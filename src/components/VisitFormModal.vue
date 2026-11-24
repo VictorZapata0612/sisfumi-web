@@ -27,7 +27,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'close'): void
-  (e: 'save', visit: Omit<Visit, 'id'> & { id?: string }): void
+  (e: 'save', visit: Omit<Visit, 'id'> & { id?: string } | Array<Omit<Visit, 'id'> & { id?: string }>): void
   (e: 'refresh'): void
 }>()
 
@@ -49,6 +49,7 @@ const clientSearchTerm = ref('')
 const showClientResults = ref(false)
 const clientSearchContainer = ref<HTMLElement | null>(null)
 const isSubmitting = ref(false)
+const selectedBranchAddresses = ref<string[]>([])
 
 const visitEnd = ref('')
 const lastStart = ref<number | null>(null)
@@ -313,6 +314,16 @@ const availableLocations = computed(() => {
   }
   return locations
 })
+const selectedServiceBranches = computed(() => {
+  const client = planningStore.clients.find((c: Client) => c.id === localVisit.value.id_cliente)
+  const service = availableServices.value.find((s: any) => (s.tipo_servicio || s.name) === localVisit.value.tipo_visita) as Service | undefined
+  if (!client || !service?.sucursales_asignadas?.length) return []
+  return availableLocations.value.filter((location) => service.sucursales_asignadas!.some((assigned) => {
+    if (assigned === 'Principal') return location.value === client.direccion
+    const branch = client.sucursales?.find((item: any) => item.id === assigned || item.nombre === assigned)
+    return branch?.direccion === location.value
+  }))
+})
 
 watch(
   () => props.show,
@@ -353,6 +364,7 @@ watch(
         })
       } else {
         clientSearchTerm.value = ''
+        selectedBranchAddresses.value = []
         localVisit.value = {
           fecha_visita_date: props.selectedDate
             ? formatDateInput(props.selectedDate)
@@ -393,6 +405,7 @@ watch(
     if (!isEditMode.value) {
       localVisit.value.tipo_visita = ''
       localVisit.value.ubicacion = ''
+      selectedBranchAddresses.value = []
     }
   },
 )
@@ -420,23 +433,8 @@ watch(
     if (client?.serviceSheet?.services) {
       const service = client.serviceSheet.services.find((s: Service) => s.tipo_servicio === newTipo)
 
-      // Si el servicio tiene sucursales asignadas, tomamos la primera
-      if (service && service.sucursales_asignadas && service.sucursales_asignadas.length > 0) {
-        const branchIdOrName = service.sucursales_asignadas[0]
-        let addressToSelect = ''
-
-        if (branchIdOrName === 'Principal') {
-          addressToSelect = client.direccion
-        } else {
-          // Buscamos la sucursal por ID o por nombre para obtener su dirección exacta
-          const branch = client.sucursales?.find((b: any) => b.id === branchIdOrName || b.nombre === branchIdOrName)
-          if (branch) addressToSelect = branch.direccion
-        }
-
-        if (addressToSelect) {
-          localVisit.value.ubicacion = addressToSelect
-        }
-      }
+      selectedBranchAddresses.value = selectedServiceBranches.value.map((location) => location.value)
+      if (selectedBranchAddresses.value.length === 1) localVisit.value.ubicacion = selectedBranchAddresses.value[0]
     }
   }
 )
@@ -477,11 +475,20 @@ const handleSubmit = async () => {
 
   localVisit.value.zona = visitZone
 
-  const visitToSave: typeof localVisit.value & { duracion_minutos?: number; sucursal: string } = {
+  const visitToSave: typeof localVisit.value & { duracion_minutos?: number; sucursal: string; visitGroupId?: string } = {
     ...localVisit.value,
     sucursal: sucursalNombre // <-- LO INCLUIDOS EN EL OBJETO QUE VIAJA A FIREBASE
   }
   visitToSave.duracion_minutos = durationMinutes.value
+  const locationsToSave = !visitToSave.id && selectedBranchAddresses.value.length > 1
+    ? availableLocations.value.filter((location) => selectedBranchAddresses.value.includes(location.value))
+    : []
+  if (selectedServiceBranches.value.length > 1 && selectedBranchAddresses.value.length === 0) {
+    isSubmitting.value = false
+    showToast({ title: 'Selecciona sucursales', message: 'Elige al menos una sucursal para programar el servicio.', type: 'warning' })
+    return
+  }
+  if (locationsToSave.length > 1) visitToSave.visitGroupId = crypto.randomUUID()
   const combinedDateTime = new Date(visitStart.value)
   visitToSave.fecha_visita = combinedDateTime.toISOString()
   delete visitToSave.fecha_visita_date
@@ -493,11 +500,28 @@ const handleSubmit = async () => {
       : authStore.user?.uid
   }
 
+  const emitVisits = () => {
+    if (locationsToSave.length <= 1) {
+      emit('save', visitToSave)
+      return
+    }
+    const clientBranches = client?.sucursales ?? []
+    const visits = locationsToSave.map((location) => {
+      const branch = clientBranches.find((item: any) => item.direccion === location.value)
+      return {
+        ...visitToSave,
+        ubicacion: location.value,
+        sucursal: location.value === client?.direccion ? '' : (branch?.nombre || ''),
+        zona: branch?.zona || client?.zona || 'Sin Zona',
+      }
+    })
+    emit('save', visits)
+  }
   const technicians = visitToSave.fumigadores_asignados || []
 
   if (technicians.length === 0 || visitToSave.isUrgent) {
     isSubmitting.value = false
-    emit('save', visitToSave)
+    emitVisits()
     return
   }
 
@@ -519,12 +543,12 @@ const handleSubmit = async () => {
         confirmationText: 'Sí, programar',
         onConfirm: () => {
           isSubmitting.value = false
-          emit('save', visitToSave)
+          emitVisits()
         }
       })
     } else {
       isSubmitting.value = false
-      emit('save', visitToSave)
+      emitVisits()
     }
   } catch (error: any) {
     isSubmitting.value = false
@@ -587,6 +611,52 @@ const addChatNote = () => {
   localVisit.value.internalNotes.push(note)
   newChatNote.value = ''
 }
+
+const agendaHours = computed(() => {
+  const opening = Number(settingsStore.workspacePreferences.operations.opensAt.slice(0, 2))
+  const closing = Math.ceil(Number(settingsStore.workspacePreferences.operations.closesAt.slice(0, 2)) +
+    Number(settingsStore.workspacePreferences.operations.closesAt.slice(3)) / 60)
+  const selectedHour = Number(localVisit.value.fecha_visita_time?.slice(0, 2) || opening)
+  const first = Math.min(opening, selectedHour)
+  const last = Math.min(24, Math.max(closing, selectedHour + 1))
+  return Array.from({ length: last - first }, (_, index) => String(first + index).padStart(2, '0') + ':00')
+})
+
+const loadedAgenda = computed(() => {
+  const dayStart = colombiaTimestamp((localVisit.value.fecha_visita_date || '') + 'T00:00')
+  const dayEnd = dayStart + 86_400_000
+  const byTechnician = new Map<string, { start: number; end: number }[]>()
+  for (const visit of planningStore.monthlyVisits) {
+    if (visit.id === localVisit.value.id || visit.estado_visita === 'Cancelada') continue
+    const start = new Date(visit.fecha_visita).getTime()
+    const end = start + (visit.duracion_minutos || 60) * 60_000
+    if (!(start < dayEnd && end > dayStart)) continue
+    for (const name of visit.fumigadores_asignados || []) {
+      const slots = byTechnician.get(name) || []
+      slots.push({ start, end })
+      byTechnician.set(name, slots)
+    }
+  }
+  return byTechnician
+})
+
+function agendaSlot(hour: string, technician: string) {
+  const start = colombiaTimestamp((localVisit.value.fecha_visita_date || '') + 'T' + hour)
+  const end = start + 3_600_000
+  const occupied = loadedAgenda.value.get(technician)?.some(slot => slot.start < end && slot.end > start)
+  const selected = localVisit.value.fumigadores_asignados?.includes(technician) &&
+    visitStart.value < end && colombiaTimestamp(visitEnd.value) > start
+  if (selected) return occupied ? 'Posible cruce' : 'Nueva visita'
+  return occupied ? 'Ocupado' : '—'
+}
+
+function chooseAgendaSlot(hour: string, technician: string) {
+  localVisit.value.fecha_visita_time = hour
+  shiftVisitEnd()
+  const assigned = localVisit.value.fumigadores_asignados || []
+  if (!assigned.includes(technician)) localVisit.value.fumigadores_asignados = [...assigned, technician]
+}
+
 </script>
 
 <template>
@@ -597,7 +667,7 @@ const addChatNote = () => {
 
     <!-- Modal Panel -->
     <div
-      class="relative bg-[var(--shell-surface)] rounded-2xl border border-[var(--shell-border)] shadow-2xl w-full max-w-4xl flex flex-col max-h-[calc(100dvh-2rem)] overflow-hidden transform transition-all animate-fade-in">
+      class="relative bg-[var(--shell-surface)] rounded-2xl border border-[var(--shell-border)] shadow-2xl w-full max-w-7xl flex flex-col max-h-[calc(100dvh-2rem)] overflow-hidden transform transition-all animate-fade-in">
 
       <!-- Header -->
       <div class="visit-form-header flex shrink-0 items-start justify-between gap-3 p-4 sm:p-5">
@@ -687,7 +757,17 @@ const addChatNote = () => {
                 </option>
               </select>
             </div>
-            <div>
+            <div v-if="selectedServiceBranches.length > 1 && !isEditMode" class="md:col-span-2">
+              <label class="text-xs font-bold text-[var(--shell-muted)] uppercase tracking-wider mb-2 block">Sucursales asignadas al servicio</label>
+              <div class="grid gap-2 sm:grid-cols-2">
+                <label v-for="loc in selectedServiceBranches" :key="loc.value" class="flex items-start gap-2 rounded-lg border border-[var(--shell-border)] p-3 text-sm">
+                  <input v-model="selectedBranchAddresses" type="checkbox" :value="loc.value" class="mt-0.5 accent-red-600" />
+                  <span>{{ loc.text }}</span>
+                </label>
+              </div>
+              <p class="mt-1 text-xs text-[var(--shell-muted)]">Se creará una visita por sucursal, con la misma fecha, horario y técnicos.</p>
+            </div>
+            <div v-else>
               <label class="text-xs font-bold text-[var(--shell-muted)] uppercase tracking-wider mb-2 block">Punto de Servicio /
                 Ubicación</label>
               <select v-model="localVisit.ubicacion" class="input-field-dark w-full" required
@@ -698,12 +778,40 @@ const addChatNote = () => {
             </div>
           </div>
 
+          <div class="grid items-start gap-4 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+          <section class="min-w-0 rounded-xl border border-[var(--shell-border)] bg-[var(--shell-input)] p-4">
+            <h3 class="text-lg font-bold">Agenda del equipo</h3>
+            <label class="mt-3 block text-sm font-semibold">
+              Fecha de inicio
+              <input type="date" v-model="localVisit.fecha_visita_date" @change="shiftVisitEnd" class="input-field-dark mt-1 block w-full" required />
+            </label>
+            <p class="my-3 text-xs text-[var(--shell-muted)]">Consulta las visitas cargadas y elige una hora. Los cruces se comprueban al confirmar.</p>
+            <div v-if="sortedTechnicians.length" class="max-h-96 overflow-auto rounded-lg border border-[var(--shell-border)]">
+              <table class="w-full border-collapse text-center text-xs">
+                <thead class="sticky top-0 bg-[var(--shell-surface)]">
+                  <tr><th scope="col" class="p-2">Hora</th><th v-for="tech in sortedTechnicians" :key="tech.id" scope="col" class="min-w-28 border-l border-[var(--shell-border)] p-2">{{ tech.nombreCompleto }}</th></tr>
+                </thead>
+                <tbody>
+                  <tr v-for="hour in agendaHours" :key="hour" class="border-t border-[var(--shell-border)]">
+                    <th scope="row" class="p-2 tabular-nums">{{ hour }}</th>
+                    <td v-for="tech in sortedTechnicians" :key="tech.id" class="border-l border-[var(--shell-border)] p-1">
+                      <button type="button" class="w-full rounded p-2 hover:ring-1 hover:ring-red-500" :class="agendaSlot(hour, tech.nombreCompleto) === '—' ? 'text-[var(--shell-muted)]' : agendaSlot(hour, tech.nombreCompleto) === 'Ocupado' ? 'bg-[var(--shell-surface)] font-semibold' : 'bg-red-500/20 font-bold'"
+                        :aria-label="`Elegir ${hour} para ${tech.nombreCompleto}. ${agendaSlot(hour, tech.nombreCompleto) === '—' ? 'Sin visitas cargadas' : agendaSlot(hour, tech.nombreCompleto)}`"
+                        :disabled="!localVisit.fecha_visita_date" @click="chooseAgendaSlot(hour, tech.nombreCompleto)">
+                        {{ agendaSlot(hour, tech.nombreCompleto) }}
+                      </button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p v-else class="text-sm text-[var(--shell-muted)]">No hay técnicos en la selección actual.</p>
+          </section>
+          <section class="min-w-0 space-y-4 rounded-xl border border-[var(--shell-border)] p-4">
+          <h3 class="text-lg font-bold">Detalles de la visita</h3>
+
           <!-- Sección: Fecha, Hora y Estado -->
           <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div>
-              <label class="text-xs font-bold text-[var(--shell-muted)] uppercase tracking-wider mb-2 block">Fecha</label>
-              <input type="date" aria-label="Fecha de inicio" v-model="localVisit.fecha_visita_date" @change="shiftVisitEnd" class="input-field-dark w-full" required />
-            </div>
             <div>
               <label class="text-xs font-bold text-[var(--shell-muted)] uppercase tracking-wider mb-2 block">Hora de inicio</label>
               <input type="time" aria-label="Hora de inicio" v-model="localVisit.fecha_visita_time" class="input-field-dark w-full" required @change="shiftVisitEnd" />
@@ -750,10 +858,9 @@ const addChatNote = () => {
             </div>
           </div>
 
-          <!-- Sección: Notas -->
-          <div>
-            <label class="text-xs font-bold text-[var(--shell-muted)] uppercase tracking-wider mb-2 block">Observaciones y
-              Notas</label>
+          <details class="rounded-lg border border-[var(--shell-border)] p-3">
+            <summary class="cursor-pointer font-semibold">Notas y plantillas</summary>
+            <div class="mt-3">
             <section v-if="availableTemplates.length || canSaveNoteTemplate"
               class="mb-3 rounded-xl border border-[var(--shell-border)] bg-[var(--shell-input)] p-3" aria-label="Plantillas">
               <h3 class="mb-2 text-sm font-bold"><i class="fas fa-file-alt visit-active mr-1" aria-hidden="true"></i> Plantillas</h3>
@@ -799,10 +906,11 @@ const addChatNote = () => {
             </section>
             <textarea v-model="localVisit.notas_visita" rows="3" class="input-field-dark w-full resize-none"
               placeholder="Escribe instrucciones especiales para los técnicos..."></textarea>
-          </div>
+            </div>
+          </details>
 
           <!-- Sección: Urgencia y Organizador -->
-          <div class="flex flex-col sm:flex-row items-center justify-between gap-4 pt-4 border-t border-[var(--shell-border)]">
+          <div class="flex flex-col justify-between gap-3 border-t border-[var(--shell-border)] pt-4 xl:flex-row xl:items-center">
             <div class="flex items-center gap-4 px-4 py-3 rounded-2xl transition-all w-full sm:w-auto"
               :class="localVisit.isUrgent ? 'bg-red-500/10 border border-red-500/30' : 'bg-[var(--shell-input)] border border-transparent'">
               <div class="relative inline-flex items-center cursor-pointer">
@@ -827,10 +935,10 @@ const addChatNote = () => {
               </p>
             </div>
           </div>
-        </div>
 
-<!-- Sección: Correos de Clientes Invitados (Dinámico por Cliente) -->
-          <div class="p-4 bg-[var(--shell-input)] rounded-xl border border-[var(--shell-border)] space-y-3">
+          <details class="rounded-lg border border-[var(--shell-border)] p-3">
+            <summary class="cursor-pointer font-semibold">Invitados y Google Calendar</summary>
+            <div class="mt-3 space-y-3">
             <label class="text-xs font-bold text-[var(--shell-muted)] uppercase tracking-wider flex items-center gap-2">
               <i class="fas fa-envelope text-[#d60000]"></i> Correos del Cliente a Invitar ({{ currentClientName }})
             </label>
@@ -892,6 +1000,11 @@ const addChatNote = () => {
               </button>
             </div>
           </div>
+
+          </details>
+          </section>
+          </div>
+        </div>
 
         <!-- Pestaña: HISTORIAL -->
         <div v-show="activeTab === 'history'" class="space-y-4 animate-fade-in">

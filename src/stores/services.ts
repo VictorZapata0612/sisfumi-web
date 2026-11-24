@@ -1,3 +1,4 @@
+import { servicePricingEnabled } from '@/config/features'
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { ref, computed } from 'vue'
 import { defineStore } from 'pinia'
@@ -217,7 +218,7 @@ export const useServicesStore = defineStore('services', () => {
       authStore.userRole?.startsWith('Coordinador') &&
       authStore.userRole !== 'Coordinador Nacional'
 
-    if (isZoneCoordinator && service.valor === 0) {
+    if (servicePricingEnabled && isZoneCoordinator && service.valor === 0) {
       service.needsPriceApproval = true
       service.requesterUid = authStore.user?.uid
     }
@@ -250,6 +251,7 @@ export const useServicesStore = defineStore('services', () => {
    * Carga la lista de servicios pendientes de asignación de precio.
    */
   async function fetchPendingPriceRequests() {
+    if (!servicePricingEnabled) return
     const authStore = useAuthStore()
     const canView =
       authStore.userRole === 'Administrador' ||

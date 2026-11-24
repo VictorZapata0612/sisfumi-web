@@ -1,5 +1,6 @@
 <!-- eslint-disable @typescript-eslint/no-explicit-any -->
 <script setup lang="ts">
+import { servicePricingEnabled } from '@/config/features'
 import { ref, onMounted, computed, nextTick } from 'vue'
 import { useServicesStore, type PendingPriceRequest, type Service } from '@/stores/services'
 import { useAuthStore } from '@/stores/auth'
@@ -33,12 +34,12 @@ const visibleServices = computed(() => (servicesStore.serviceSheet?.services ?? 
   .filter(({ service }) => (!statusFilter.value || service.estado_servicio === statusFilter.value) &&
     (!branchFilter.value || !service.sucursales_asignadas.length ||
       service.sucursales_asignadas.includes(branchFilter.value))))
-const isPricePending = (service: Service) => service.needsPriceApproval === true && Number(service.valor) === 0
+const isPricePending = (service: Service) => servicePricingEnabled && service.needsPriceApproval === true && Number(service.valor) === 0
 const summary = computed(() => {
   const services = servicesStore.serviceSheet?.services ?? []
   return [
     { label: 'Activos', value: services.filter((item) => item.estado_servicio === 'Activo').length, icon: 'fa-check-circle' },
-    { label: 'Precio pendiente', value: services.filter(isPricePending).length, icon: 'fa-dollar-sign' },
+    ...(servicePricingEnabled ? [{ label: 'Precio pendiente', value: services.filter(isPricePending).length, icon: 'fa-dollar-sign' }] : []),
     { label: 'Completados', value: services.filter((item) => item.estado_servicio === 'Completado').length, icon: 'fa-clipboard-check' },
   ]
 })
@@ -70,7 +71,7 @@ const filteredClients = computed(() => {
 })
 
 const canApprovePrices = computed(() => {
-  return (
+  return servicePricingEnabled && (
     authStore.userRole === 'Administrador' ||
     authStore.userRole === 'Jefe' ||
     authStore.userRole === 'Coordinador Nacional'
@@ -145,7 +146,7 @@ function editDetail() {
 }
 
 async function handlePriceRequest(request: PendingPriceRequest) {
-  if (assigningPrice.value) return
+  if (!servicePricingEnabled || assigningPrice.value) return
   assigningPrice.value = true
   priceFeedback.value = ''
   try {
@@ -244,7 +245,7 @@ const getBranchNamesForRequest = (branchIds?: string[], clientId?: string) => {
       </div>
     </header>
 
-    <div v-if="servicesStore.serviceSheet" class="grid gap-3 sm:grid-cols-3">
+    <div v-if="servicesStore.serviceSheet" class="grid gap-3" :class="servicePricingEnabled ? 'sm:grid-cols-3' : 'sm:grid-cols-2'">
       <article v-for="item in summary" :key="item.label" class="service-panel flex items-center gap-3 p-4">
         <span class="service-icon grid size-10 shrink-0 place-items-center rounded-lg"><i class="fas" :class="item.icon" aria-hidden="true"></i></span>
         <div><p class="muted text-sm">{{ item.label }}</p><p class="text-xl font-extrabold tabular-nums">{{ item.value }}</p></div>

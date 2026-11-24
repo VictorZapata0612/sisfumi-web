@@ -10,6 +10,7 @@ import {
   updateDoc,
   type Unsubscribe,
 } from 'firebase/firestore'
+import { servicePricingEnabled } from '@/config/features'
 import { db } from '@/firebase/config'
 import { useAuthStore } from './auth'
 
@@ -48,6 +49,7 @@ export const useNotificationStore = defineStore('notifications', () => {
    * Escucha en tiempo real las solicitudes de precio pendientes.
    */
   function listenForPriceRequests() {
+    if (!servicePricingEnabled) return
     const authStore = useAuthStore()
 
     // ✅ CORRECCIÓN: Añadir una guarda para asegurar que el usuario existe antes de continuar.
@@ -107,10 +109,10 @@ export const useNotificationStore = defineStore('notifications', () => {
     generalNotificationUnsubscribe = onSnapshot(
       q,
       (snapshot) => {
-        generalNotificationsCount.value = snapshot.size
         notifications.value = snapshot.docs.map(
           (doc) => ({ id: doc.id, ...doc.data() }) as Notification,
-        )
+        ).filter((item) => servicePricingEnabled || item.type !== 'price_request')
+        generalNotificationsCount.value = notifications.value.length
         loading.value = false
       },
       () => {

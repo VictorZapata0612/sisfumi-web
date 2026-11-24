@@ -1,6 +1,7 @@
 <!-- eslint-disable @typescript-eslint/no-explicit-any -->
 <script setup lang="ts">
-import { ref, watch, computed, nextTick, onUnmounted } from 'vue'
+import { servicePricingEnabled } from '@/config/features'
+import { ref, watch, computed, nextTick } from 'vue'
 import type { Service } from '@/stores/services'
 import { useServicesStore } from '@/stores/services'
 import { useAuthStore } from '@/stores/auth'
@@ -45,9 +46,17 @@ const form = ref<Service>({
 })
 const preferredDaysText = ref('')
 
-const serviceTypesList = computed(() => settingsStore.businessData?.serviceTypes || [])
+const serviceTypesList = computed(() => {
+  const types = settingsStore.businessData?.serviceTypes || []
+  const current = props.service?.tipo_servicio
+  return current && !types.some(type => type.name === current) ? [...types, { name: current }] : types
+})
 // Reemplaza los valores de este array con la lista EXACTA (mayúsculas/minúsculas) de tu bot
-const frequencyOptions = computed(() => ['UNICA', 'SEMANAL', 'QUINCENAL', 'MENSUAL', 'BIMESTRAL', 'TRIMESTRAL', 'SEMESTRAL', 'ANUAL'])
+const frequencyOptions = computed(() => {
+  const options = ['UNICA', 'SEMANAL', 'QUINCENAL', 'MENSUAL', 'BIMESTRAL', 'TRIMESTRAL', 'SEMESTRAL', 'ANUAL']
+  const current = props.service?.frecuencia
+  return current && !options.includes(current) ? [...options, current] : options
+})
 const formattedValor = computed({
   get() {
     return form.value.valor.toLocaleString('es-CO')
@@ -60,35 +69,14 @@ const formattedValor = computed({
 
 const isEditMode = computed(() => props.serviceIndex !== -1)
 const canSetPrice = computed(
-  () =>
+  () => servicePricingEnabled && (
     authStore.userRole === 'Administrador' ||
     authStore.userRole === 'Jefe' ||
-    authStore.userRole === 'Coordinador Nacional',
+    authStore.userRole === 'Coordinador Nacional'),
 )
 
-const showTooltip = ref(false)
 const isSaving = ref(false)
 const priceInput = ref<HTMLInputElement>()
-let tooltipTimer: ReturnType<typeof setTimeout>
-
-const handleTooltipEnter = () => {
-  showTooltip.value = true
-  resetTooltipTimer()
-}
-
-const handleTooltipLeave = () => {
-  showTooltip.value = false
-  clearTimeout(tooltipTimer)
-}
-
-const resetTooltipTimer = () => {
-  clearTimeout(tooltipTimer)
-  tooltipTimer = setTimeout(() => {
-    showTooltip.value = false
-  }, 3000)
-}
-
-onUnmounted(() => clearTimeout(tooltipTimer))
 
 const sucursalesOptions = computed(() => {
   const client = servicesStore.selectedClient
@@ -209,17 +197,19 @@ const handleSave = async () => {
   if (recurrence.unit === 'WEEK') {
     recurrence.preferredDays = recurrence.preferredDays.filter((day) => day >= 0 && day <= 6)
   }
-  billing.periodValue = Math.max(0, Number(billing.periodValue) || form.value.valor)
-  billing.includedVisits = Math.max(1, Number(billing.includedVisits) || recurrence.visitsPerPeriod)
-  billing.additionalVisitValue = Math.max(
-    0,
-    Number(billing.additionalVisitValue) || form.value.valor,
-  )
+  if (servicePricingEnabled) {
+    billing.periodValue = Math.max(0, Number(billing.periodValue) || form.value.valor)
+    billing.includedVisits = Math.max(1, Number(billing.includedVisits) || recurrence.visitsPerPeriod)
+    billing.additionalVisitValue = Math.max(
+      0,
+      Number(billing.additionalVisitValue) || form.value.valor,
+    )
+  }
   form.value.recurrence = recurrence
   form.value.billing = billing
 
   // Salvaguarda: Si no tiene permisos, forzamos el valor a 0
-  if (!canSetPrice.value) {
+  if (servicePricingEnabled && !canSetPrice.value) {
     form.value.valor = 0
   }
 
@@ -243,7 +233,7 @@ const handleSave = async () => {
     emit('save', form.value, props.serviceIndex)
 
     // Retroalimentación visual diferenciada según el rol
-    if (!canSetPrice.value) {
+    if (servicePricingEnabled && !canSetPrice.value) {
       showToast({
         title: 'Servicio en Revisión',
         message: 'Servicio creado sin precio. Se ha notificado al Coordinador Nacional para su asignación.',
@@ -288,54 +278,32 @@ const handleSave = async () => {
           :disabled="isSaving" @click="$emit('close')"><i class="fas fa-times" aria-hidden="true"></i></button>
       </header>
 
-      <form @submit.prevent="handleSave" id="service-editor" class="service-editor-body min-h-0 overflow-y-auto p-4 sm:p-5" :class="{ 'price-body': priceMode }" :aria-busy="isSaving">
-        <!-- Configuración Básica -->
-        <section class="service-editor-card">
-          <h3 class="editor-section-title"><i class="fas fa-clipboard-list" aria-hidden="true"></i> Datos del servicio</h3>
-          <div class="grid gap-3 sm:grid-cols-2">
-            <div>
-              <label for="serviceType" class="form-label">Tipo de Servicio <span class="text-red-400">*</span></label>
-              <div class="relative">
-                <select v-model="form.tipo_servicio" id="serviceType" class="input-field-dark w-full appearance-none"
-                  required>
-                  <option disabled value="">Seleccione...</option>
-                  <option v-for="s in serviceTypesList" :key="s.name" :value="s.name">
-                    {{ s.name }}
-                  </option>
-                </select>
-                <div class="absolute inset-y-0 right-0 flex items-center px-2 pointer-events-none text-[var(--shell-muted)]">
-                  <i class="fas fa-chevron-down text-xs"></i>
-                </div>
+      <form @submit.prevent="handleSave" id="service-editor" class="service-editor-body min-h-0 overflow-y-auto p-4 sm:p-5" :aria-busy="isSaving">
+        <div class="grid gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+        <div class="space-y-4">
+          <section class="service-editor-card space-y-4">
+            <fieldset>
+              <legend class="mb-2 text-lg font-bold">¿Qué servicio vas a ofrecer?</legend>
+              <div class="grid gap-2 sm:grid-cols-2">
+                <label v-for="type in serviceTypesList" :key="type.name" class="cursor-pointer">
+                  <input v-model="form.tipo_servicio" type="radio" name="service-type" :value="type.name" class="peer sr-only" required />
+                  <span class="flex h-full items-center gap-2 rounded-lg border border-[var(--shell-border)] p-3 text-sm font-semibold peer-checked:border-[#E50914] peer-focus-visible:ring-2 peer-focus-visible:ring-red-500">
+                    <i class="fas fa-clipboard-list" aria-hidden="true"></i>{{ type.name }}
+                  </span>
+                </label>
               </div>
-            </div>
-            <div>
-              <label for="serviceFrequency" class="form-label flex items-center gap-2">
-                Frecuencia <span class="text-red-400">*</span>
-                <div class="relative" @mouseenter="handleTooltipEnter" @mouseleave="handleTooltipLeave"
-                  @mousemove="resetTooltipTimer">
-                  <i class="fas fa-info-circle text-[var(--shell-muted)] hover:text-cyan-400 cursor-help text-xs"></i>
-                  <div
-                    class="absolute bottom-full left-1/2 transform -translate-x-1/2 mb-2 w-48 bg-gray-800 text-xs text-gray-200 p-2 rounded shadow-lg transition-opacity duration-300 ease-in-out pointer-events-none z-10 border border-[var(--shell-border)] text-center"
-                    :class="showTooltip ? 'opacity-100' : 'opacity-0'">
-                    Opciones: Mensual, Bimestral, Trimestral, Semestral, Anual, Ocasional.
-                  </div>
-                </div>
-              </label>
-              <div class="relative">
-                <select v-model="form.frecuencia" id="serviceFrequency" class="input-field-dark w-full appearance-none"
-                  required>
-                  <option disabled value="">Seleccione...</option>
-                  <option v-for="f in frequencyOptions" :key="f" :value="f">
-                    {{ f }}
-                  </option>
-                </select>
-                <div class="absolute inset-y-0 right-0 flex items-center px-2 pointer-events-none text-[var(--shell-muted)]">
-                  <i class="fas fa-chevron-down text-xs"></i>
-                </div>
+              <p v-if="!serviceTypesList.length" class="text-sm text-[var(--shell-muted)]">No hay tipos de servicio disponibles.</p>
+            </fieldset>
+            <fieldset>
+              <legend class="mb-2 font-bold">¿Cada cuánto?</legend>
+              <div class="flex flex-wrap gap-2">
+                <label v-for="frequency in frequencyOptions" :key="frequency" class="cursor-pointer">
+                  <input v-model="form.frecuencia" type="radio" name="service-frequency" :value="frequency" class="peer sr-only" required />
+                  <span class="block rounded-full border border-[var(--shell-border)] px-3 py-2 text-xs capitalize peer-checked:border-[#E50914] peer-checked:bg-[#E50914] peer-checked:text-white peer-focus-visible:ring-2 peer-focus-visible:ring-red-500">{{ frequency.toLowerCase() }}</span>
+                </label>
               </div>
-            </div>
-          </div>
-        </section>
+            </fieldset>
+          </section>
 
         <!-- Planificación y facturación -->
         <section class="service-editor-card">
@@ -353,15 +321,15 @@ const handleSave = async () => {
                 placeholder="Ej.: 2, 4, 6" />
               <p class="text-xs text-[var(--shell-muted)] mt-1">Días del mes separados por coma.</p>
             </div>
-            <div>
+            <div class="hidden">
               <label for="billingModel" class="form-label">Modelo de facturación</label>
-              <select v-model="form.billing!.model" id="billingModel" class="input-field-dark w-full">
+              <select v-model="form.billing!.model" id="billingModel" class="input-field-dark w-full" disabled>
                 <option value="PER_VISIT">Por visita</option>
                 <option value="FIXED_PERIOD">Fija por periodo</option>
                 <option value="INCLUDED_PLUS_ADDITIONAL">Incluidas + adicionales</option>
               </select>
             </div>
-            <div v-if="form.billing?.model !== 'PER_VISIT'">
+            <div v-if="canSetPrice && form.billing?.model !== 'PER_VISIT'">
               <label for="periodValue" class="form-label">Valor del periodo</label>
               <input v-model.number="form.billing!.periodValue" type="number" min="0" id="periodValue"
                 class="input-field-dark w-full" />
@@ -371,7 +339,7 @@ const handleSave = async () => {
               <input v-model.number="form.billing!.includedVisits" type="number" min="1" id="includedVisits"
                 class="input-field-dark w-full" />
             </div>
-            <div v-if="form.billing?.model === 'INCLUDED_PLUS_ADDITIONAL'">
+            <div v-if="canSetPrice && form.billing?.model === 'INCLUDED_PLUS_ADDITIONAL'">
               <label for="additionalVisitValue" class="form-label">Valor visita adicional</label>
               <input v-model.number="form.billing!.additionalVisitValue" type="number" min="0"
                 id="additionalVisitValue" class="input-field-dark w-full" />
@@ -381,9 +349,9 @@ const handleSave = async () => {
 
         <!-- Detalles Financieros y Estado -->
         <section class="service-editor-card" :class="{ 'order-first': priceMode }">
-          <h3 class="editor-section-title"><i class="fas fa-dollar-sign" aria-hidden="true"></i> Valor y estado</h3>
+          <h3 class="editor-section-title"><i class="fas fa-dollar-sign" aria-hidden="true"></i> {{ servicePricingEnabled ? 'Valor y estado' : 'Estado' }}</h3>
           <div class="grid gap-3 sm:grid-cols-2">
-            <p v-if="!canSetPrice" class="pricing-note sm:col-span-2">El valor quedará pendiente de asignación.</p>
+            <p v-if="servicePricingEnabled && !canSetPrice" class="pricing-note sm:col-span-2">El valor quedará pendiente de asignación.</p>
             <div v-if="canSetPrice">
               <label for="serviceValue" class="form-label">Valor del Servicio</label>
               <div class="relative">
@@ -430,6 +398,18 @@ const handleSave = async () => {
           </div>
           <p class="mt-2 text-xs text-[var(--shell-muted)]">{{ form.sucursales_asignadas.length ? form.sucursales_asignadas.length + ' seleccionadas' : 'Aplica a todas las sucursales si no seleccionas ninguna.' }}</p>
         </section>
+        </div>
+        <aside class="service-editor-card self-start lg:sticky lg:top-0">
+          <h3 class="editor-section-title">Resumen del servicio</h3>
+          <dl class="divide-y divide-[var(--shell-border)]">
+            <div class="py-3"><dt class="form-label">Servicio</dt><dd>{{ form.tipo_servicio || 'Selecciona un servicio' }}</dd></div>
+            <div class="py-3"><dt class="form-label">Frecuencia</dt><dd>{{ form.frecuencia || 'Selecciona una frecuencia' }}</dd></div>
+            <div class="py-3"><dt class="form-label">Visitas por periodo</dt><dd>{{ form.recurrence?.visitsPerPeriod || 1 }}</dd></div>
+            <div class="py-3"><dt class="form-label">Cobertura</dt><dd>{{ sucursalesOptions.filter(option => form.sucursales_asignadas.includes(option.value)).map(option => option.text).join(', ') || 'Todas las sucursales' }}</dd></div>
+            <div class="py-3"><dt class="form-label">Estado</dt><dd>{{ form.estado_servicio }}</dd></div>
+          </dl>
+        </aside>
+        </div>
       </form>
 
       <footer class="flex shrink-0 flex-wrap justify-end gap-2 border-t border-[var(--shell-border)] bg-[var(--shell-input)] p-4 sm:px-5">
@@ -445,9 +425,9 @@ const handleSave = async () => {
 </template>
 
 <style scoped>
-.service-editor-panel { max-width: 58rem; max-height: calc(100dvh - 2rem); color: var(--shell-text); }
+.service-editor-panel { max-width: 72rem; max-height: calc(100dvh - 2rem); color: var(--shell-text); }
 .price-editor { max-width: 42rem; }
-.service-editor-body { display: grid; gap: 0.85rem; scrollbar-color: var(--shell-scroll-thumb) var(--shell-scroll-track); }
+.service-editor-body { scrollbar-color: var(--shell-scroll-thumb) var(--shell-scroll-track); }
 .service-editor-card { min-width: 0; padding: 0.9rem; border: 1px solid var(--shell-border); border-radius: 0.75rem; }
 .editor-section-title {
   display: flex; align-items: center; gap: 0.55rem;
@@ -456,9 +436,6 @@ const handleSave = async () => {
 }
 .editor-section-title i { color: var(--service-accent); }
 .pricing-note { padding: 0.6rem; border-radius: 0.55rem; background: var(--service-tint); color: var(--service-accent); font-size: 0.8rem; }
-@media (min-width: 900px) {
-  .service-editor-body:not(.price-body) { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; }
-}
 
 .service-form-heading { border-bottom: 1px solid var(--shell-border); background: linear-gradient(115deg, var(--service-tint), var(--shell-surface) 72%); }
 .service-form-icon { background: var(--service-tint); color: var(--service-accent); }

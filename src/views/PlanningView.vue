@@ -189,31 +189,39 @@ const eventsByDay = computed(() => {
   return days
 })
 
-const conflictIds = computed(() => {
-  const conflicts = new Set<string>()
-  const latestByTechnician = new Map<string, { end: number; id: string }>()
-  const events = [...allCalendarEvents.value].sort((a, b) => new Date(a.start).getTime() - new Date(b.start).getTime())
-  for (const event of events) {
-    if (event.source !== 'internal' || event.extendedProps?.estado_visita !== 'Programada' || !event.end) continue
-    const start = new Date(event.start).getTime()
-    const end = new Date(event.end).getTime()
-    if (!(end > start)) continue
-    for (const name of new Set<string>(event.extendedProps.fumigadores_asignados ?? [])) {
-      const previous = latestByTechnician.get(name)
-      if (previous && previous.end > start) {
-        conflicts.add(previous.id)
-        conflicts.add(event.id)
+const conflictPairs = computed(() => {
+  const pairs: Array<{ first: any; second: any; technicians: string[]; overlapStart: Date; overlapEnd: Date }> = []
+  const events = allCalendarEvents.value
+    .filter((event) => event.source === 'internal' && event.extendedProps?.estado_visita === 'Programada' && event.end)
+    .sort((a, b) => new Date(a.start).getTime() - new Date(b.start).getTime())
+  for (let i = 0; i < events.length; i++) {
+    const first = events[i]
+    const firstStart = new Date(first.start).getTime()
+    const firstEnd = new Date(first.end!).getTime()
+    for (let j = i + 1; j < events.length; j++) {
+      const second = events[j]
+      const secondStart = new Date(second.start).getTime()
+      if (secondStart >= firstEnd) break
+      const secondEnd = new Date(second.end!).getTime()
+      const firstGroup = first.extendedProps?.visitGroupId
+      const secondGroup = second.extendedProps?.visitGroupId
+      if (firstGroup && firstGroup === secondGroup) continue
+      const technicians = (first.extendedProps?.fumigadores_asignados ?? []).filter((name: string) =>
+        (second.extendedProps?.fumigadores_asignados ?? []).includes(name))
+      if (technicians.length && Math.min(firstEnd, secondEnd) > Math.max(firstStart, secondStart)) {
+        pairs.push({ first, second, technicians, overlapStart: new Date(Math.max(firstStart, secondStart)), overlapEnd: new Date(Math.min(firstEnd, secondEnd)) })
       }
-      if (!previous || end > previous.end) latestByTechnician.set(name, { end, id: event.id })
     }
   }
-  return conflicts
+  return pairs
 })
+const conflictIds = computed(() => new Set(conflictPairs.value.flatMap(({ first, second }) => [first.id, second.id])))
 const conflictEvents = computed(() => {
   const events = calendarView.value === 'day' ? selectedDateEvents.value
     : calendarView.value === 'week' ? daysInWeek.value.flatMap(({ date }) => eventsByDay.value.get(date.toDateString()) ?? [])
       : agendaEvents.value
-  return events.filter((event) => conflictIds.value.has(event.id))
+  const ids = new Set(events.map((event) => event.id))
+  return conflictPairs.value.filter(({ first, second }) => ids.has(first.id) && ids.has(second.id))
 })
 const showConflicts = ref(false)
 
@@ -472,8 +480,9 @@ const handleSaveVisit = async (visitData: any) => {
   if (isSavingVisit.value) return
   isSavingVisit.value = true
   try {
-    await planningStore.saveVisit(visitData) // @ts-ignore
-    showToast({ title: 'Éxito', message: 'Visita guardada correctamente.', type: 'success' })
+    const visits = Array.isArray(visitData) ? visitData : [visitData]
+    for (const visit of visits) await planningStore.saveVisit(visit) // @ts-ignore
+    showToast({ title: 'Éxito', message: visits.length > 1 ? `Se guardaron ${visits.length} visitas, una por sucursal.` : 'Visita guardada correctamente.', type: 'success' })
     showCreateModal.value = false
     showEditModal.value = false
     loadData()
@@ -646,19 +655,9 @@ const handleQuickComplete = (visit: Visit) => {
 
       <!-- Filtros Responsivos -->
       <div class="planning-panel flex w-full flex-wrap items-center gap-3 p-3">
-        <select
-          v-model="selectedZone" aria-label="Zona"
-          @change="loadData"
-          class="input-field-dark text-sm py-1.5 w-full sm:w-auto"
-        >
+        <select v-model="selectedZone" aria-label="Zona" @change="loadData" class="input-field-dark text-sm py-1.5 w-full sm:w-auto">
           <option value="Todos">Todas las Zonas</option>
-          <option
-            v-for="zone in settingsStore.businessData.businessZones"
-            :key="zone.name"
-            :value="zone.name"
-          >
-            {{ zone.name }}
-          </option>
+          <option v-for="zone in settingsStore.businessData.businessZones" :key="zone.name" :value="zone.name">{{ zone.name }}</option>
         </select>
 
         <select
@@ -721,6 +720,7 @@ const handleQuickComplete = (visit: Visit) => {
       <!-- Columna Izquierda: Calendario -->
       <div
         class="planning-panel calendar-panel flex min-w-0 flex-col overflow-hidden"
+        :class="{ 'self-start': calendarView === 'month' }"
       >
         <!-- Toolbar Calendario -->
         <div
@@ -789,22 +789,26 @@ const handleQuickComplete = (visit: Visit) => {
           </button>
         </div>
 
-        <div v-if="conflictEvents.length" class="conflict-bar px-4 py-2 text-sm">
-          <button type="button" class="font-semibold hover:underline" :aria-expanded="showConflicts" @click="showConflicts = !showConflicts">
-            <i class="fas fa-exclamation-triangle mr-1" aria-hidden="true"></i>
-            {{ conflictEvents.length }} visitas con solapamientos
+        <div v-if="conflictEvents.length" class="conflict-panel">
+          <button type="button" class="conflict-summary" :aria-expanded="showConflicts" @click="showConflicts = !showConflicts">
+            <span class="conflict-icon"><i class="fas fa-exclamation-triangle" aria-hidden="true"></i></span>
+            <span class="min-w-0 flex-1 text-left"><strong>{{ conflictEvents.length }} cruces de horario</strong><span class="conflict-subtitle">{{ new Set(conflictEvents.flatMap(pair => pair.technicians)).size }} técnicos están asignados a visitas coincidentes. Revisa los detalles antes de confirmar.</span></span>
+            <i class="fas" :class="showConflicts ? 'fa-chevron-up' : 'fa-chevron-down'" aria-hidden="true"></i>
           </button>
-          <ul v-if="showConflicts" class="mt-2 space-y-1">
-            <li v-for="event in conflictEvents" :key="event.id">
-              <button type="button" class="text-left hover:underline" @click="openEditModal(event)">
-                {{ new Date(event.start).toLocaleString('es-CO', { dateStyle: 'short', timeStyle: 'short' }) }} · {{ event.title }}
-              </button>
-            </li>
-          </ul>
+          <div v-if="showConflicts" class="conflict-list">
+            <article v-for="pair in conflictEvents" :key="`${pair.first.id}-${pair.second.id}`" class="conflict-card">
+              <div class="conflict-card-heading"><span class="conflict-date">{{ pair.overlapStart.toLocaleDateString('es-CO', { weekday: 'short', day: 'numeric', month: 'short' }) }}</span><span class="conflict-duration">Cruce {{ pair.overlapStart.toLocaleTimeString('es-CO', { hour: 'numeric', minute: '2-digit' }) }}–{{ pair.overlapEnd.toLocaleTimeString('es-CO', { hour: 'numeric', minute: '2-digit' }) }}</span></div>
+              <p class="conflict-technician"><i class="fas fa-user-hard-hat" aria-hidden="true"></i> {{ pair.technicians.join(', ') }}</p>
+              <div class="conflict-visits">
+                <button type="button" class="conflict-visit" @click="openEditModal(pair.first)"><span>{{ pair.first.title || 'Cliente sin nombre' }}</span><span>{{ new Date(pair.first.start).toLocaleTimeString('es-CO', { hour: 'numeric', minute: '2-digit' }) }}–{{ new Date(pair.first.end).toLocaleTimeString('es-CO', { hour: 'numeric', minute: '2-digit' }) }}</span></button>
+                <button type="button" class="conflict-visit" @click="openEditModal(pair.second)"><span>{{ pair.second.title || 'Cliente sin nombre' }}</span><span>{{ new Date(pair.second.start).toLocaleTimeString('es-CO', { hour: 'numeric', minute: '2-digit' }) }}–{{ new Date(pair.second.end).toLocaleTimeString('es-CO', { hour: 'numeric', minute: '2-digit' }) }}</span></button>
+              </div>
+            </article>
+          </div>
         </div>
 
         <!-- Vista MES -->
-        <div v-if="calendarView === 'month'" class="flex-grow flex flex-col overflow-hidden">
+        <div v-if="calendarView === 'month'" class="flex flex-col">
           <!-- Días Semana -->
           <div
             class="grid grid-cols-7 border-b border-[var(--shell-border)] bg-[var(--shell-surface)] text-center py-2 shrink-0"
@@ -818,7 +822,7 @@ const handleQuickComplete = (visit: Visit) => {
           </div>
 
           <!-- Grid Días -->
-          <div class="grid grid-cols-7 flex-grow overflow-y-auto">
+          <div class="grid grid-cols-7">
             <div
               v-for="(day, index) in calendarGridDays"
               :key="index"
@@ -847,10 +851,10 @@ const handleQuickComplete = (visit: Visit) => {
               </span>
 
               <!-- Contenedor Eventos -->
-              <div class="flex-grow flex flex-col gap-1 overflow-hidden">
-                <div class="flex-grow relative w-full">
+              <div class="min-w-0 overflow-hidden">
+                <div class="w-full">
                   <!-- VISTA MÓVIL: Puntos/Indicadores Compactos -->
-                  <div class="md:hidden flex flex-wrap gap-1 content-start absolute inset-0">
+                  <div class="md:hidden flex flex-wrap gap-1 content-start">
                     <div
                       v-for="event in eventsByDay.get(day.date.toDateString())?.slice(0, 8)"
                       :key="event.id"
@@ -865,7 +869,7 @@ const handleQuickComplete = (visit: Visit) => {
                   </div>
 
                   <!-- VISTA ESCRITORIO: Barras de Texto -->
-                  <div class="hidden md:flex flex-col gap-1 absolute inset-0 overflow-hidden">
+                  <div class="hidden md:flex min-w-0 flex-col gap-1 overflow-hidden">
                     <div
                       v-for="event in eventsByDay.get(day.date.toDateString())?.slice(0, 3)"
                       :key="event.id"
@@ -1353,7 +1357,22 @@ const handleQuickComplete = (visit: Visit) => {
 .calendar-panel { min-height: 32rem; }
 .month-event { color: #111; }
 [data-theme='dark'] .month-event { color: #fff; }
-.conflict-bar { color: var(--planning-warning); border-bottom: 1px solid var(--shell-border); background: var(--shell-input); }
+.conflict-panel { margin: 0.75rem; overflow: hidden; border: 1px solid color-mix(in srgb, var(--planning-warning) 35%, var(--shell-border)); border-radius: 0.85rem; color: var(--shell-text); background: color-mix(in srgb, var(--planning-warning) 5%, var(--shell-surface)); }
+.conflict-summary { display: flex; width: 100%; align-items: center; gap: 0.75rem; padding: 0.85rem 1rem; }
+.conflict-summary:hover { background: color-mix(in srgb, var(--planning-warning) 7%, transparent); }
+.conflict-icon { display: grid; width: 2.25rem; height: 2.25rem; flex: 0 0 auto; place-items: center; border-radius: 0.7rem; color: var(--planning-warning); background: color-mix(in srgb, var(--planning-warning) 13%, transparent); }
+.conflict-subtitle { display: block; margin-top: 0.15rem; color: var(--shell-muted); font-size: 0.75rem; }
+.conflict-list { display: grid; gap: 0.6rem; border-top: 1px solid var(--shell-border); padding: 0.75rem; }
+.conflict-card { border: 1px solid var(--shell-border); border-radius: 0.7rem; background: var(--shell-surface); padding: 0.75rem; }
+.conflict-card-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.35rem; }
+.conflict-date { font-size: 0.8rem; font-weight: 700; text-transform: capitalize; }
+.conflict-duration { border-radius: 999px; background: color-mix(in srgb, var(--planning-warning) 12%, transparent); padding: 0.2rem 0.55rem; color: var(--planning-warning); font-size: 0.72rem; font-weight: 700; }
+.conflict-technician { margin-top: 0.45rem; color: var(--shell-muted); font-size: 0.75rem; }
+.conflict-visits { display: grid; gap: 0.35rem; margin-top: 0.55rem; }
+.conflict-visit { display: flex; width: 100%; justify-content: space-between; gap: 0.75rem; border-radius: 0.45rem; background: var(--shell-input); padding: 0.5rem 0.65rem; text-align: left; font-size: 0.78rem; }
+.conflict-visit:hover { outline: 1px solid var(--planning-warning); }
+.conflict-visit span:first-child { font-weight: 600; }
+.conflict-visit span:last-child { flex: 0 0 auto; color: var(--shell-muted); }
 .conflict-label { color: var(--planning-warning); }
 .day-event:hover { background: var(--shell-input); }
 .planning-status-blue { color: #205084; }

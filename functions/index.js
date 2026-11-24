@@ -2207,10 +2207,14 @@ exports.deleteProfilePicture = onCall({ cors: true }, async (request) => {
   }
 })
 
+// Keep in sync with src/config/features.ts when reactivating the workflow.
+const servicePricingEnabled = false
+
 /**
  * Obtiene la cantidad de servicios pendientes de asignación de precio.
  */
 exports.getPendingPriceRequestsCount = protectedCall('servicios', 'view', { cors: true }, async (request) => {
+  if (!servicePricingEnabled) return { count: 0 }
   if (!request.auth) {
     throw new HttpsError('unauthenticated', 'La solicitud debe estar autenticada.')
   }
@@ -2256,6 +2260,7 @@ exports.getPendingPriceRequestsCount = protectedCall('servicios', 'view', { cors
  * Al ser una función "onCall", Firebase maneja CORS automáticamente.
  */
 exports.getPendingPriceRequests = protectedCall('servicios', 'view', { cors: true }, async (request) => {
+  if (!servicePricingEnabled) return { requests: [] }
   if (!request.auth || !APPROVER_ROLES.includes(request.auth.token.role)) {
     // Si el usuario no tiene permiso, lanzamos un error específico.
     throw new HttpsError('permission-denied', 'No tienes permiso para realizar esta acción.')
@@ -3470,9 +3475,7 @@ exports.getConsolidatedPlanningData = protectedCall('planeacion', 'view',
 
   let zoneToFilter = null
   if (hasGlobalAccess) {
-    if (requestedZone && requestedZone !== 'Todos') {
-      zoneToFilter = requestedZone
-    }
+    if (requestedZone && requestedZone !== 'Todos') zoneToFilter = requestedZone
   } else if (userZone) {
     zoneToFilter = userZone
   } else {
@@ -4531,6 +4534,9 @@ exports.getConsolidatedDashboardStats = onCall(
  * Se activa cuando un coordinador guarda un servicio con valor 0.
  */
 exports.requestPriceForService = onCall({ cors: true }, async (request) => {
+  if (!servicePricingEnabled) {
+    throw new HttpsError('failed-precondition', 'La asignación de precios está deshabilitada.')
+  }
   assertClientManager(request)
   const { data } = request
 
@@ -4602,6 +4608,7 @@ async function sendNotificationToAdmins(payload) {
  * vez de la colección Firestore `users` sin sincronizar.
  */
 exports.onServicePriceAssigned = onDocumentUpdated('servicios/{serviceSheetId}', async (event) => {
+  if (!servicePricingEnabled) return null
   const beforeData = event.data.before.data()
   const afterData = event.data.after.data()
   const clientId = afterData.clientId
@@ -6719,6 +6726,31 @@ exports.saveServiceSheet = protectedCall('servicios', 'view',
         (item) =>
           (item.id && item.id === serviceId) || item.tipo_servicio === service.tipo_servicio,
       )
+      if (!servicePricingEnabled) {
+        const stored = existingServices.find((item, storedIndex) =>
+          (item.id || `${sheetData.clientId}-service-${storedIndex + 1}`) === serviceId,
+        )
+        const normalized = {
+          ...service,
+          id: serviceId,
+          valor: Number(stored?.valor || 0),
+          sucursales_asignadas: assignedBranches,
+        }
+        if (service.billing) {
+          normalized.billing = {
+            ...service.billing,
+            periodValue: Number(stored?.billing?.periodValue ?? stored?.valor ?? 0),
+            additionalVisitValue: Number(stored?.billing?.additionalVisitValue ?? stored?.valor ?? 0),
+          }
+        } else if (stored?.billing) {
+          normalized.billing = stored.billing
+        }
+        for (const key of ['needsPriceApproval', 'requesterUid']) {
+          if (stored?.[key] !== undefined) normalized[key] = stored[key]
+          else delete normalized[key]
+        }
+        return normalized
+      }
       if (!canSetPrice && value > 0 && Number(previous?.valor || 0) !== value) {
         throw new HttpsError('permission-denied', 'No tienes permiso para asignar ese precio.')
       }
@@ -6882,6 +6914,7 @@ exports.sendCustomPasswordReset = onCall({ cors: true }, async (request) => {
 exports.onServiceSheetUpdateForPriceRequest = onDocumentWritten(
   'servicios/{serviceSheetId}',
   async (event) => {
+    if (!servicePricingEnabled) return null
     if (!event.data.after.exists) {
       return null
     }
