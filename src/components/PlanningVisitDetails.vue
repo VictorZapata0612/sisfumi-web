@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { httpsCallable } from 'firebase/functions'
 import { functions } from '@/firebase/config'
 import { usePlanningStore, type Visit, type VisitHistoryLog, type VisitNoteVersion } from '@/stores/planning'
+import { useAuthStore } from '@/stores/auth'
 import { useToast } from '@/composables/useToast'
 
 const props = defineProps<{ visit: Visit; range: string; canEdit: boolean }>()
@@ -15,6 +16,46 @@ const templateId = ref('')
 const templateSearch = ref('')
 const draft = ref(props.visit.notas_visita || '')
 const savedNote = ref(draft.value)
+const auth = useAuthStore()
+const canCreateTemplate = computed(() => props.canEdit && ['Administrador', 'Jefe'].includes(auth.userRole ?? ''))
+const templateEditor = ref<{ name: string; note: string } | null>(null)
+const templateNameInput = ref<HTMLInputElement | null>(null)
+const savingTemplate = ref(false)
+const templateError = ref('')
+
+async function openTemplateEditor(note = '') {
+  if (!canCreateTemplate.value) return
+  if (!templateEditor.value) {
+    templateEditor.value = { name: '', note }
+    templateError.value = ''
+  }
+  tab.value = 'Detalle'
+  await nextTick()
+  templateNameInput.value?.focus()
+}
+
+async function createTemplate() {
+  const name = templateEditor.value?.name.trim()
+  const note = templateEditor.value?.note.trim()
+  if (!canCreateTemplate.value || !name || !note || savingTemplate.value) return
+
+  savingTemplate.value = true
+  templateError.value = ''
+  try {
+    const id = await planning.saveVisitTemplate({
+      templateName: name, notas_visita: note, tipo_visita: '', notesOnly: true,
+    })
+    templateSearch.value = ''
+    templateId.value = id || ''
+    templateEditor.value = null
+    tab.value = 'Detalle'
+    showToast({ title: 'Plantilla guardada', message: name, type: 'success' })
+  } catch (error) {
+    templateError.value = error instanceof Error ? error.message : 'No se pudo guardar la plantilla.'
+  } finally {
+    savingTemplate.value = false
+  }
+}
 const saving = ref(false)
 const history = ref<VisitHistoryLog[]>([])
 const noteVersions = ref<VisitNoteVersion[]>()
@@ -177,7 +218,31 @@ function formatHistoryDate(value: unknown) {
             <div><dt class="inline font-semibold">Cobertura configurada </dt><dd class="inline">{{ coverage.join(' · ') || 'Sin cobertura disponible' }}</dd></div>
           </dl>
         </details>
-        <label class="block text-sm font-bold">Plantilla de nota
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h4 class="text-sm font-bold">Plantillas de notas</h4>
+          <button v-if="canCreateTemplate" type="button" class="detail-button" :aria-expanded="!!templateEditor"
+            :disabled="!!templateEditor" @click="openTemplateEditor()">+ Nueva plantilla</button>
+        </div>
+        <form v-if="templateEditor" class="space-y-2 rounded-lg border border-[var(--shell-border)] p-3"
+          aria-label="Nueva plantilla de nota" @submit.prevent="createTemplate">
+          <label class="block text-xs font-bold">Nombre
+            <input ref="templateNameInput" v-model="templateEditor.name" class="detail-field mt-1"
+              maxlength="100" required :disabled="savingTemplate" />
+          </label>
+          <label class="block text-xs font-bold">Texto de la plantilla
+            <textarea v-model="templateEditor.note" class="detail-field mt-1 resize-y" rows="4"
+              required :disabled="savingTemplate" />
+          </label>
+          <p v-if="templateError" role="alert" class="break-words text-xs font-semibold">{{ templateError }}</p>
+          <div class="flex flex-wrap justify-end gap-2">
+            <button type="button" class="detail-button" :disabled="savingTemplate" @click="templateEditor = null">Cancelar</button>
+            <button type="submit" class="detail-button template-save"
+              :disabled="savingTemplate || !templateEditor.name.trim() || !templateEditor.note.trim()">
+              {{ savingTemplate ? 'Guardando…' : 'Guardar plantilla' }}
+            </button>
+          </div>
+        </form>
+        <label class="block text-xs font-bold">Buscar plantilla
           <input v-model="templateSearch" type="search" placeholder="Buscar plantilla" class="detail-field mt-2" />
         </label>
         <select v-model="templateId" class="detail-field" aria-label="Seleccionar plantilla">
@@ -196,7 +261,11 @@ function formatHistoryDate(value: unknown) {
         <label class="block text-sm font-bold">Nota de la visita
           <textarea v-model="draft" class="detail-field mt-2 resize-y" rows="5" :readonly="!canEdit" :disabled="saving" />
         </label>
-        <button v-if="canEdit" type="button" class="detail-button" :disabled="!canSave" @click="saveNote">{{ saving ? 'Guardando…' : 'Guardar nota' }}</button>
+        <div class="flex flex-wrap gap-2">
+          <button v-if="canEdit" type="button" class="detail-button" :disabled="!canSave" @click="saveNote">{{ saving ? 'Guardando…' : 'Guardar nota' }}</button>
+          <button v-if="canCreateTemplate && draft.trim()" type="button" class="detail-button"
+            @click="openTemplateEditor(draft)">Guardar nota como plantilla</button>
+        </div>
         <template v-if="visit.internalNotes?.length">
           <h4 class="text-xs font-bold">Notas internas</h4>
           <p v-for="note in visit.internalNotes" :key="note.id" class="break-words border-t border-[var(--shell-border)] pt-2 text-xs">
@@ -249,5 +318,6 @@ function formatHistoryDate(value: unknown) {
 .detail-button { border: 1px solid var(--shell-border); border-radius: .4rem; padding: .45rem .55rem; font-size: .75rem; font-weight: 700; }
 .detail-button:hover:enabled { border-color: #e50914; }
 .detail-button[aria-pressed='true'] { border-color: #e50914; }
+.template-save { background: #c7000c; border-color: #c7000c; color: white; }
 .detail-button:disabled { opacity: .55; }
 </style>

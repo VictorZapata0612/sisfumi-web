@@ -285,10 +285,16 @@ export const usePlanningStore = defineStore('planning', () => {
    * Guarda (crea o actualiza) una plantilla de visita.
    */
   async function saveVisitTemplate(templateData: Omit<VisitTemplate, 'id'> & { id?: string }) {
-    const saveTemplateFn = httpsCallable(functions, 'saveVisitTemplate')
-    await saveTemplateFn({ templateData })
-    // After saving, refresh the list
+    const saveTemplateFn = httpsCallable<
+      { templateData: typeof templateData },
+      { success: boolean; templateId: string }
+    >(functions, 'saveVisitTemplate')
+    const { data } = await saveTemplateFn({ templateData })
     await fetchVisitTemplates()
+    if (data.templateId && !visitTemplates.value.some(template => template.id === data.templateId)) {
+      visitTemplates.value.push({ ...templateData, id: data.templateId })
+    }
+    return data.templateId
   }
 
   /**
