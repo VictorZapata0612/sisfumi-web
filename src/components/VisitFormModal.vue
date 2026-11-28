@@ -22,6 +22,8 @@ const props = defineProps<{
   show: boolean
   visit: Visit | null
   selectedDate: Date | null
+  originalVisit?: Visit | null
+  initialSlot?: { date: string; time: string; technician: string | null } | null
   saving?: boolean
 }>()
 
@@ -75,6 +77,18 @@ const visitStart = computed(() => colombiaTimestamp(
   (localVisit.value.fecha_visita_date || '') + 'T' + (localVisit.value.fecha_visita_time || ''),
 ))
 const durationMinutes = computed(() => (colombiaTimestamp(visitEnd.value) - visitStart.value) / 60000)
+const scheduleChanged = computed(() => {
+  const original = props.originalVisit
+  if (!original || !Number.isFinite(visitStart.value) || !(durationMinutes.value > 0)) return false
+  const names = (localVisit.value.fumigadores_asignados || []) as string[]
+  return +new Date(original.fecha_visita) !== visitStart.value ||
+    (original.duracion_minutos || 60) !== durationMinutes.value ||
+    original.ubicacion !== localVisit.value.ubicacion ||
+    JSON.stringify([...(original.fumigadores_asignados || [])].sort()) !== JSON.stringify([...names].sort())
+})
+const moveTime = new Intl.DateTimeFormat('es-CO', {
+  dateStyle: 'short', timeStyle: 'short', timeZone: 'America/Bogota',
+})
 const durationLabel = computed(() => {
   const minutes = durationMinutes.value
   if (!Number.isFinite(minutes) || minutes <= 0) return ''
@@ -355,12 +369,12 @@ watch(
       } else {
         clientSearchTerm.value = ''
         localVisit.value = {
-          fecha_visita_date: props.selectedDate
+          fecha_visita_date: props.initialSlot?.date || (props.selectedDate
             ? formatDateInput(props.selectedDate)
-            : formatDateInput(new Date()),
-          fecha_visita_time: settingsStore.workspacePreferences.operations.opensAt,
+            : formatDateInput(new Date())),
+          fecha_visita_time: props.initialSlot?.time || settingsStore.workspacePreferences.operations.opensAt,
           estado_visita: 'Programada',
-          fumigadores_asignados: [],
+          fumigadores_asignados: props.initialSlot?.technician ? [props.initialSlot.technician] : [],
           isUrgent: false
         }
       }
@@ -843,6 +857,10 @@ function chooseSlot(hour: string, technician: string) {
                   <option v-for="item in availableTemplates" :key="item.id" :value="item.id">{{ item.templateName }}</option>
                 </select>
               </label>
+              <div v-if="selectedTemplate?.notas_visita?.trim()" class="mt-2 rounded-lg border border-[var(--shell-border)] p-3">
+                <p class="text-xs font-bold">Vista previa de la nota</p>
+                <p class="mt-1 max-h-32 overflow-auto whitespace-pre-wrap break-words text-sm">{{ selectedTemplate.notas_visita }}</p>
+              </div>
               <div class="mt-2 flex flex-wrap gap-2">
                 <button v-if="selectedTemplate?.notas_visita?.trim()" type="button" class="visit-form-button"
                   :disabled="savingTemplate" @click="insertNoteTemplate">Insertar nota</button>
@@ -992,13 +1010,13 @@ function chooseSlot(hour: string, technician: string) {
               <div class="bg-[var(--shell-input)] border border-[var(--shell-border)] p-4 rounded-xl">
                 <div class="flex justify-between items-start mb-2">
                   <span class="text-xs font-bold text-[#d60000] uppercase tracking-wider">{{ log.action }}</span>
-                  <span class="text-[10px] text-[var(--shell-muted)] font-mono">{{ new Date(log.timestamp.toDate()).toLocaleString()
+                  <span class="text-[10px] text-[var(--shell-muted)] font-mono">{{ new Date(log.timestamp).toLocaleString('es-CO', { timeZone: 'America/Bogota' })
                     }}</span>
                 </div>
                 <p class="text-sm text-[var(--shell-muted)] leading-relaxed">{{ log.details }}</p>
                 <div class="mt-2 flex items-center gap-2 text-xs text-[var(--shell-muted)]">
                   <i class="fas fa-user-circle"></i>
-                  <span>{{ log.userEmail }}</span>
+                  <span>{{ log.userName || log.userEmail }}</span>
                 </div>
               </div>
             </div>
@@ -1033,6 +1051,13 @@ function chooseSlot(hour: string, technician: string) {
 
       </form>
 
+      <section v-if="scheduleChanged" class="shrink-0 border-t border-[var(--shell-border)] px-4 py-2 text-xs sm:px-5"
+        aria-label="Vista previa del movimiento">
+        <p class="font-bold">Destino del movimiento</p>
+        <p>{{ moveTime.format(visitStart) }} – {{ moveTime.format(colombiaTimestamp(visitEnd)) }}</p>
+        <p>{{ localVisit.ubicacion || 'Sede Principal' }} · {{ localVisit.fumigadores_asignados?.join(', ') || 'Sin técnico' }}</p>
+      </section>
+
       <!-- Footer Actions -->
       <div class="visit-footer flex shrink-0 flex-wrap justify-between gap-3 p-4 sm:px-5">
         <button v-if="isEditMode" @click.prevent="handleDelete" type="button"
@@ -1049,7 +1074,7 @@ function chooseSlot(hour: string, technician: string) {
             class="visit-form-button visit-primary">
             <i v-if="isSubmitting || saving" class="fas fa-spinner fa-spin mr-2"></i>
             <i v-else class="fas fa-save mr-2"></i>
-            {{ isSubmitting || saving ? (isEditMode ? 'Guardando...' : 'Creando visita...') : (isEditMode ? 'Guardar Cambios' : 'Confirmar Programación') }}
+            {{ isSubmitting || saving ? (isEditMode ? 'Guardando...' : 'Creando visita...') : (isEditMode ? (scheduleChanged ? 'Confirmar movimiento' : 'Guardar Cambios') : 'Confirmar Programación') }}
           </button>
         </div>
       </div>

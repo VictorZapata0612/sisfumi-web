@@ -67,7 +67,7 @@ export interface Client {
   // eslint-disable-next-line @typescript-eslint/ban-ts-comment
   // @ts-ignore
   serviceSheet?: { services: Service[] }
-  sucursales?: { nombre: string; direccion: string; zona: string }[]
+  sucursales?: { id?: string; nombre: string; direccion: string; zona: string }[]
 }
 
 export interface Technician {
@@ -101,10 +101,21 @@ export interface VisitTemplate {
   notas_visita?: string
 }
 
+export interface VisitNoteVersion {
+  id: string
+  timestamp: string
+  operation: 'create' | 'update' | 'delete'
+  side: 'before' | 'after'
+  userName: string
+  note: string
+  internalNotes: { text: string; author: string }[]
+}
+
 export interface VisitHistoryLog {
   id: string
-  timestamp: { toDate: () => Date }
+  timestamp: string
   userEmail: string
+  userName?: string
   action: string
   details: string
 }
@@ -293,6 +304,15 @@ export const usePlanningStore = defineStore('planning', () => {
   /**
    * Crea o actualiza una visita.
    */
+  async function checkVisitCalendarSync(visitId: string, retry = false) {
+    const check = httpsCallable<
+      { visitId: string; retry: boolean },
+      { status: 'synced' | 'pending' | 'retryable' | 'missing' | 'not-required' | 'linked' }
+    >(functions, 'checkVisitCalendarSync')
+    const { data } = await check({ visitId, retry })
+    return data.status
+  }
+
   async function saveVisit(visitData: Omit<Visit, 'id'> & { id?: string }) {
     const functionName = visitData.id ? 'updateVisit' : 'createVisit'
     const saveVisitFn = httpsCallable(functions, functionName)
@@ -351,11 +371,20 @@ export const usePlanningStore = defineStore('planning', () => {
     }
   }
 
-  async function completeVisitsByDay(date: string, zone: string) {
-    const completeDay = httpsCallable<{ date: string; zone: string }, { completedIds: string[] }>(
+  async function previewVisitsByDay(date: string, zone: string) {
+    const previewDay = httpsCallable<
+      { preview: { date: string; zone: string } },
+      { visitIds: string[]; unassignedCount: number }
+    >(functions, 'completeVisitsByDay')
+    const { data } = await previewDay({ preview: { date, zone } })
+    return data
+  }
+
+  async function completeVisitsByDay(date: string, zone: string, visitIds: string[]) {
+    const completeDay = httpsCallable<{ date: string; zone: string; visitIds: string[] }, { completedIds: string[] }>(
       functions, 'completeVisitsByDay',
     )
-    const { data } = await completeDay({ date, zone })
+    const { data } = await completeDay({ date, zone, visitIds })
     const ids = new Set(data.completedIds)
     for (const visit of monthlyVisits.value) {
       if (ids.has(visit.id)) visit.estado_visita = 'Realizada'
@@ -367,7 +396,16 @@ export const usePlanningStore = defineStore('planning', () => {
   /**
    * Obtiene el historial de cambios para una visita específica.
    */
-  async function fetchVisitHistory(visitId: string): Promise<VisitHistoryLog[]> {
+  async function fetchVisitAudit(visitId: string) {
+    const request = httpsCallable<
+      { visitId: string; includeNotes: boolean },
+      { history: VisitHistoryLog[]; noteVersions?: VisitNoteVersion[] }
+    >(functions, 'getVisitHistory')
+    const { data } = await request({ visitId, includeNotes: true })
+    return data
+  }
+
+  async function fetchVisitHistory(visitId: string, reportError = false): Promise<VisitHistoryLog[]> {
     try {
       const getHistoryFn = httpsCallable(functions, 'getVisitHistory')
       const result = (await getHistoryFn({ visitId })) as {
@@ -376,6 +414,7 @@ export const usePlanningStore = defineStore('planning', () => {
       return result.data.history || []
     } catch (err: any) {
       console.error(`Error fetching history for visit ${visitId}:`, err)
+      if (reportError) throw err
       // Devuelve un array vacío en caso de error para no romper la UI
       return []
     }
@@ -401,14 +440,17 @@ export const usePlanningStore = defineStore('planning', () => {
     selectedCalendarUid,
     fetchPlanningData,
     saveVisit,
+    checkVisitCalendarSync,
     deleteVisit,
     batchAssignVisits,
     quickCompleteVisit,
+    previewVisitsByDay,
     completeVisitsByDay,
     clearCalendarData,
     saveVisitTemplate,
     deleteVisitTemplate,
     fetchVisitTemplates,
     fetchVisitHistory,
+    fetchVisitAudit,
   }
 })

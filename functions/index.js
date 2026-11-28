@@ -1564,6 +1564,7 @@ async function createOrUpdateCalendarEvent(
       await visitRef.update({
         googleEventId: created.data.id,
         calendarSyncedAt: admin.firestore.FieldValue.serverTimestamp(),
+        calendarSyncedKey: visitCalendarKey(visitData),
         activeOrganizerUid: uid,
         calendarEventMissing: false,
         calendarEventMissingAt: admin.firestore.FieldValue.delete(),
@@ -1582,7 +1583,7 @@ async function createOrUpdateCalendarEvent(
       requestBody: { ...eventResource, id: targetEventId },
     })
 
-    const updates = { activeOrganizerUid: uid, calendarSyncedAt: admin.firestore.FieldValue.serverTimestamp() }
+    const updates = { activeOrganizerUid: uid, calendarSyncedAt: admin.firestore.FieldValue.serverTimestamp(), calendarSyncedKey: visitCalendarKey(visitData) }
     if (!visitData.googleEventId) updates.googleEventId = targetEventId
     if (visitData.calendarEventMissing) {
       updates.calendarEventMissing = false
@@ -1792,6 +1793,20 @@ exports.listCalendarIntegrations = onCall({ cors: true }, async (request) => {
   }
 })
 
+async function resolveVisitHistoryAuthor(uid, email) {
+  if (uid === 'SYSTEM') return { userName: 'Sistema', userEmail: '' }
+  try {
+    const auth = admin.auth()
+    const user = uid ? await auth.getUser(uid) : await auth.getUserByEmail(email)
+    return {
+      userName: user.displayName?.trim() || user.email || 'Usuario sin nombre',
+      userEmail: user.email || email || '',
+    }
+  } catch {
+    return { userName: email || 'Usuario no disponible', userEmail: email || '' }
+  }
+}
+
 /**
  * =================================================================================
  * FUNCIÓN PARA OBTENER EL HISTORIAL DE UNA VISITA
@@ -1806,7 +1821,7 @@ exports.getVisitHistory = protectedCall('planeacion', 'view', { cors: true }, as
 
   try {
     // Verificar que el usuario tiene acceso a la visita
-    const { ref: visitRef } = await getAuthorizedVisit(request, visitId)
+    const { ref: visitRef, data: visit } = await getAuthorizedVisit(request, visitId)
 
     const historySnapshot = await visitRef
       .collection('history')
@@ -1830,7 +1845,55 @@ exports.getVisitHistory = protectedCall('planeacion', 'view', { cors: true }, as
       }
     })
 
-    return { history }
+    if (!history.some(entry => entry.action === 'CREATE_VISIT') && visit.createdAt) {
+      history.push({
+        id: 'creation',
+        action: 'CREATE_VISIT',
+        details: visit.createdBy === 'SYSTEM' ? 'Visita generada automáticamente.' : 'Visita creada.',
+        timestamp: visit.createdAt.toDate?.().toISOString() || visit.createdAt,
+        actorUid: visit.createdBy || null,
+      })
+    }
+    history.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))
+
+    const authors = new Map()
+    const resolvedHistory = await Promise.all(history.map(async entry => {
+      const previous = entry.userEmail || entry.adminEmail || ''
+      const email = previous.includes('@') ? previous : ''
+      const uid = entry.actorUid || (/^[A-Za-z0-9]{28}$/.test(previous) ? previous : null)
+      if (entry.userName) return entry
+      if (!uid && !email) {
+        return { ...entry, userName: previous || 'Usuario no registrado' }
+      }
+      const key = uid || email
+      if (!authors.has(key)) authors.set(key, resolveVisitHistoryAuthor(uid, email))
+      return { ...entry, ...await authors.get(key) }
+    }))
+
+    if (request.data.includeNotes !== true) return { history: resolvedHistory }
+
+    const versions = await db.collection('visit_note_history').doc(visitId).collection('versions')
+      .orderBy('eventTime', 'desc').limit(40).get()
+    const access = assertVisitManager(request)
+    const visibleVersions = versions.docs.filter(doc => access.isGlobal || doc.get('zone') === access.zona)
+    const noteVersions = await Promise.all(visibleVersions.map(async doc => {
+      const data = doc.data()
+      const uid = data.lastEditedBy
+      if (uid && !authors.has(uid)) authors.set(uid, resolveVisitHistoryAuthor(uid, ''))
+      const author = uid ? await authors.get(uid) : null
+      return {
+        id: doc.id,
+        timestamp: data.eventTime,
+        operation: data.operation,
+        side: data.side,
+        userName: author?.userName || 'Usuario no registrado',
+        note: data.notas_visita || '',
+        internalNotes: Array.isArray(data.internalNotes) ? data.internalNotes.map(note => ({
+          text: note?.text || '', author: note?.author || '',
+        })) : [],
+      }
+    }))
+    return { history: resolvedHistory, noteVersions }
   } catch (error) {
     if (error instanceof HttpsError) throw error
     logger.error(`Error al obtener el historial para la visita ${visitId}:`, error)
@@ -2348,6 +2411,7 @@ exports.createVisit = protectedCall('planeacion', 'create', { cors: true }, asyn
       createdBy: request.auth.uid,
     }
 
+    delete dataToSave.calendarSyncedKey
     const docRef = await db.collection('visitas').add(dataToSave)
 
     // ✅ CORRECCIÓN: Guardar los correos invitados dentro del bloque try
@@ -2403,6 +2467,8 @@ exports.updateVisit = protectedCall('planeacion', 'edit', { cors: true }, async 
     delete updatePayload.activeOrganizerUid
     delete updatePayload.calendarOwnerUid
     delete updatePayload.calendarEventMissing
+    delete updatePayload.calendarSyncedKey
+    delete updatePayload.calendarSyncedAt
     delete updatePayload.estado_facturacion
     delete updatePayload.billingData
     delete updatePayload.gestionPermiso
@@ -2912,7 +2978,8 @@ exports.quickCompleteVisit = protectedCall('planeacion', 'edit', { cors: true },
 
 exports.completeVisitsByDay = protectedCall('planeacion', 'edit', { cors: true }, async (request) => {
   const access = assertVisitManager(request)
-  const { date, zone } = request.data || {}
+  const { preview, visitIds } = request.data || {}
+  const { date, zone } = preview || request.data || {}
   const day = parseDay(date)
   if (!day || (typeof zone !== 'string' || !zone.trim() || zone.length > 100)) {
     throw new HttpsError('invalid-argument', 'Indica una fecha y una zona válidas.')
@@ -2923,8 +2990,21 @@ exports.completeVisitsByDay = protectedCall('planeacion', 'edit', { cors: true }
   let query = db.collection('visitas').where('fecha_visita', '>=', start).where('fecha_visita', '<', end)
   if (targetZone) query = query.where('zona', '==', targetZone)
   const snapshot = await query.get()
-  const refs = snapshot.docs.filter(doc => doc.get('estado_visita') === 'Programada' && doc.get('zona'))
-    .map(doc => doc.ref)
+  const scheduled = snapshot.docs.filter(doc => doc.get('estado_visita') === 'Programada' && doc.get('zona'))
+  if (preview) {
+    return {
+      visitIds: scheduled.map(doc => doc.id),
+      unassignedCount: scheduled.filter(doc => {
+        const technicians = doc.get('fumigadores_asignados')
+        return !Array.isArray(technicians) || !technicians.some(name => typeof name === 'string' && name.trim())
+      }).length,
+    }
+  }
+  if (visitIds !== undefined && (!Array.isArray(visitIds) || visitIds.some(id => typeof id !== 'string'))) {
+    throw new HttpsError('invalid-argument', 'La lista de visitas no es válida.')
+  }
+  const reviewed = visitIds === undefined ? null : new Set(visitIds)
+  const refs = scheduled.filter(doc => !reviewed || reviewed.has(doc.id)).map(doc => doc.ref)
   const completedIds = []
   const limit = 400
   for (let i = 0; i < refs.length; i += limit) {
@@ -4078,50 +4158,35 @@ exports.getCoordinatorForZone = onCall({ cors: true }, async (request) => {
 })
 
 exports.batchAssignVisits = protectedCall('planeacion', 'edit', { cors: true }, async (request) => {
-  assertRole(request, CLIENT_MANAGER_ROLES)
-  const { visitIds, technicians } = request.data
-
-  if (!visitIds || !visitIds.length)
-    throw new HttpsError('invalid-argument', 'No hay visitas seleccionadas')
-  if (visitIds.length > 450)
-    throw new HttpsError('invalid-argument', 'Máximo 450 visitas por lote.')
-
-  const { zona: userZone, role: userRole } = request.auth.token
-  const isGlobal = GLOBAL_CLIENT_ROLES.includes(userRole)
-
-  // ✅ MEJORA: Verificar que todas las visitas existen en paralelo
-  const visitDocs = await Promise.all(visitIds.map((id) => db.collection('visitas').doc(id).get()))
-
-  for (const visitDoc of visitDocs) {
-    if (!visitDoc.exists) {
-      throw new HttpsError('not-found', `La visita ${visitDoc.id} no existe.`)
-    }
-    if (!isGlobal && userZone && visitDoc.data().zona !== userZone) {
-      throw new HttpsError('permission-denied', 'No puedes asignar visitas fuera de tu zona.')
-    }
+  assertVisitManager(request)
+  const { visitIds, technicians } = request.data || {}
+  if (!Array.isArray(visitIds) || !visitIds.length || visitIds.length > 450 ||
+    visitIds.some(id => typeof id !== 'string' || !id.trim() || id.includes('/'))) {
+    throw new HttpsError('invalid-argument', 'Selecciona entre 1 y 450 visitas válidas.')
+  }
+  if (!Array.isArray(technicians) || !technicians.length ||
+    technicians.some(name => typeof name !== 'string' || !name.trim())) {
+    throw new HttpsError('invalid-argument', 'Selecciona al menos un técnico.')
   }
 
-  // Obtener zona del primer cliente
-  const firstVisitData = visitDocs[0].data()
-  let zoneToSet = firstVisitData.zona || 'Sin Zona'
-
-  if (!zoneToSet || zoneToSet === 'Sin Zona') {
-    const clientDoc = await db.collection('clientes').doc(firstVisitData.id_cliente).get()
-    if (clientDoc.exists) zoneToSet = clientDoc.data().zona || 'Sin Zona'
-  }
-
-  const batch = db.batch()
-  visitIds.forEach((id) => {
-    batch.update(db.collection('visitas').doc(id), {
-      fumigadores_asignados: technicians,
-      zona: zoneToSet,
-      updatedBy: request.auth.uid,
-      estado_visita: 'Programada',
-    })
+  const refs = [...new Set(visitIds)].map(id => db.collection('visitas').doc(id))
+  const names = [...new Set(technicians)]
+  await db.runTransaction(async transaction => {
+    const visits = await transaction.getAll(...refs)
+    for (const visit of visits) {
+      if (!visit.exists) throw new HttpsError('not-found', `La visita ${visit.id} no existe.`)
+      const data = visit.data()
+      assertVisitZoneAccess(request, data)
+      if (data.estado_visita !== 'Programada') {
+        throw new HttpsError('failed-precondition', 'Alguna visita ya no está programada. Actualiza Planeación.')
+      }
+      transaction.update(visit.ref, {
+        fumigadores_asignados: names,
+        updatedBy: request.auth.uid,
+      })
+    }
   })
-
-  await batch.commit()
-  return { message: `${visitIds.length} visitas asignadas correctamente.` }
+  return { message: `${refs.length} visitas asignadas correctamente.` }
 })
 
 exports.confirmAssistantAssignments = onCall({ cors: true }, async (request) => {
@@ -5494,6 +5559,41 @@ exports.archiveVisitNotes = onDocumentWritten(
   },
 )
 
+exports.checkVisitCalendarSync = protectedCall('planeacion', 'view', { cors: true }, async (request, restrictions) => {
+  const { visitId, retry } = request.data || {}
+  if (retry === true) ensureModuleAccess(restrictions, 'planeacion', 'edit')
+  const { ref } = await getAuthorizedVisit(request, visitId)
+  return db.runTransaction(async transaction => {
+    const snapshot = await transaction.get(ref)
+    const visit = snapshot.data()
+    if (!visit) throw new HttpsError('not-found', 'La visita no existe.')
+    assertVisitZoneAccess(request, visit)
+    const key = visitCalendarKey(visit)
+    if (visit.googleEventId && !visit.calendarEventMissing && visit.calendarSyncedKey === key) {
+      return { status: 'synced' }
+    }
+    if (visit.calendarEventMissing) return { status: 'missing' }
+    const day = new Intl.DateTimeFormat('sv-SE', { timeZone: 'America/Bogota', dateStyle: 'short' })
+    if (visit.estado_visita !== 'Programada' || !visit.fecha_visita?.toDate ||
+      day.format(visit.fecha_visita.toDate()) < day.format(new Date()) || !visit.fumigadores_asignados?.length) {
+      return { status: 'not-required' }
+    }
+    const updatedAt = visit.updatedAt?.toMillis?.() || 0
+    const claimedAt = visit.assignmentNotificationClaimedAt?.toMillis?.() || 0
+    if (Date.now() - Math.max(updatedAt, claimedAt) < 90_000) return { status: 'pending' }
+    if (retry !== true) return {
+      status: visit.googleEventId && !visit.calendarSyncedKey && visit.assignmentNotificationKey === key &&
+        (visit.calendarSyncedAt?.toMillis?.() || 0) >= claimedAt && claimedAt > 0 ? 'linked' : 'retryable',
+    }
+
+    transaction.update(ref, {
+      assignmentNotificationKey: admin.firestore.FieldValue.delete(),
+      assignmentNotificationClaimedAt: admin.firestore.FieldValue.serverTimestamp(),
+    })
+    return { status: 'pending' }
+  })
+})
+
 exports.handleVisitWrite = onDocumentWritten(
   { document: 'visitas/{visitId}', secrets: [googleClientSecret] },
   async (event) => {
@@ -5927,6 +6027,52 @@ exports.completeVisit = protectedCall('planeacion', 'edit', { cors: true }, asyn
     throw new HttpsError('internal', 'Ocurrió un error al completar la visita.')
   }
 })
+
+exports.logVisitHistoryChanges = onDocumentUpdated(
+  { document: 'visitas/{visitId}', retry: true },
+  async event => {
+    const before = event.data?.before.data()
+    const after = event.data?.after.data()
+    if (!before || !after) return
+
+    const date = new Intl.DateTimeFormat('es-CO', {
+      dateStyle: 'medium', timeStyle: 'short', timeZone: 'America/Bogota',
+    })
+    const visitTime = value => {
+      const time = value?.toDate?.() || new Date(value || NaN)
+      return Number.isFinite(+time) ? date.format(time) : 'Sin fecha'
+    }
+    const names = value => (Array.isArray(value) ? [...new Set(value)].sort().join(', ') : '') || 'Sin asignar'
+    const changes = [
+      ['Horario', visitTime(before.fecha_visita), visitTime(after.fecha_visita)],
+      ['Duración', before.duracion_minutos ?? 60, after.duracion_minutos ?? 60],
+      ['Técnicos', names(before.fumigadores_asignados), names(after.fumigadores_asignados)],
+      ['Estado', before.estado_visita, after.estado_visita],
+      ['Servicio', before.tipo_visita, after.tipo_visita],
+      ['Sede', before.sucursal || before.ubicacion, after.sucursal || after.ubicacion],
+    ].filter(([, previous, next]) => previous !== next)
+      .map(([label, previous, next]) => label + ': ' + (previous || '—') + ' → ' + (next || '—'))
+
+    if ((before.notas_visita || '') !== (after.notas_visita || '')) changes.push('Se actualizó la nota de la visita.')
+    if (!require('node:util').isDeepStrictEqual(before.internalNotes || [], after.internalNotes || [])) {
+      changes.push('Se actualizaron las notas internas.')
+    }
+    if (!changes.length) return
+    const actor = before.estado_visita !== after.estado_visita && after.estado_visita === 'Realizada'
+      ? after.completedBy : after.updatedBy
+    const author = actor
+      ? await resolveVisitHistoryAuthor(actor)
+      : { userName: 'Sistema o usuario no registrado', userEmail: '' }
+    const key = require('node:crypto').createHash('sha256').update(event.id).digest('hex')
+    await event.data.after.ref.collection('history').doc(key).set({
+      action: 'UPDATE_VISIT',
+      details: changes.join('\n'),
+      timestamp: admin.firestore.Timestamp.fromDate(new Date(event.time)),
+      actorUid: actor || null,
+      ...author,
+    })
+  },
+)
 
 exports.logVisitCreation = onDocumentCreated('visitas/{visitId}', async (event) => {
   const visitData = event.data.data()
