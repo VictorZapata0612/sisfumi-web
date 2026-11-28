@@ -276,33 +276,54 @@ function workloadLabel(minutes: number) {
   return [Math.floor(whole / 60) ? Math.floor(whole / 60) + ' h' : '', whole % 60 ? whole % 60 + ' min' : ''].filter(Boolean).join(' ') || '0 h'
 }
 
-const conflictIds = computed(() => {
-  const conflicts = new Set<string>()
-  const latestByTechnician = new Map<string, { end: number; id: string }>()
-  const events = [...allCalendarEvents.value].sort((a, b) => new Date(a.start).getTime() - new Date(b.start).getTime())
-  for (const event of events) {
-    if (event.source !== 'internal' || event.extendedProps?.estado_visita !== 'Programada' || !event.end) continue
-    const start = new Date(event.start).getTime()
-    const end = new Date(event.end).getTime()
-    if (!(end > start)) continue
-    for (const name of new Set<string>(event.extendedProps.fumigadores_asignados ?? [])) {
-      const previous = latestByTechnician.get(name)
-      if (previous && previous.end > start) {
-        conflicts.add(previous.id)
-        conflicts.add(event.id)
+type ConflictVisit = { id: string; title: string; start: Date; end: Date; extendedProps: Visit }
+const conflictDialog = ref<HTMLDialogElement>()
+const conflictPairs = computed(() => {
+  const activeByTechnician = new Map<string, ConflictVisit[]>()
+  const pairs = new Map<string, { visits: [ConflictVisit, ConflictVisit]; technicians: string[] }>()
+  const events = allCalendarEvents.value
+    .filter(event => event.source === 'internal' && event.extendedProps?.estado_visita === 'Programada' && +event.end > +event.start)
+    .sort((a, b) => +a.start - +b.start || a.id.localeCompare(b.id)) as ConflictVisit[]
+
+  for (const visit of events) {
+    for (const technician of new Set(visit.extendedProps.fumigadores_asignados || [])) {
+      if (!technician?.trim()) continue
+      const overlapping = (activeByTechnician.get(technician) || []).filter(other => +other.end > +visit.start)
+      for (const other of overlapping) {
+        const key = other.id + '/' + visit.id
+        const pair = pairs.get(key) || { visits: [other, visit], technicians: [] }
+        pair.technicians.push(technician)
+        pairs.set(key, pair)
       }
-      if (!previous || end > previous.end) latestByTechnician.set(name, { end, id: event.id })
+      overlapping.push(visit)
+      activeByTechnician.set(technician, overlapping)
     }
   }
-  return conflicts
+  return [...pairs.values()]
 })
-const conflictEvents = computed(() => {
-  const events = calendarView.value === 'day' ? selectedDateEvents.value
+
+const visibleConflictIds = computed(() => {
+  const events = calendarView.value === 'day' ? filteredSelectedDateEvents.value
     : calendarView.value === 'week' ? daysInWeek.value.flatMap(({ date }) => eventsByDay.value.get(date.toDateString()) ?? [])
       : agendaEvents.value
-  return events.filter((event) => conflictIds.value.has(event.id))
+  return new Set(events.map(event => event.id))
 })
-const showConflicts = ref(false)
+
+const visibleConflictPairs = computed(() => conflictPairs.value.filter(pair =>
+  pair.visits.some(visit => visibleConflictIds.value.has(visit.id)),
+))
+const conflictingVisitCount = computed(() => new Set(visibleConflictPairs.value.flatMap(pair =>
+  pair.visits.filter(visit => visibleConflictIds.value.has(visit.id)).map(visit => visit.id),
+)).size)
+const conflictDateFormatter = new Intl.DateTimeFormat('es-CO', {
+  timeZone: 'America/Bogota', dateStyle: 'medium', timeStyle: 'short',
+})
+
+function openConflictVisit(visit: ConflictVisit) {
+  conflictDialog.value?.close()
+  showAgendaVisit(visit)
+}
+
 
 const isToday = (day: Date) => {
   const today = new Date()
@@ -1084,18 +1105,13 @@ const handleQuickComplete = (visit: Visit) => {
           </button>
         </div>
 
-        <div v-if="conflictEvents.length" class="conflict-bar px-4 py-2 text-sm">
-          <button type="button" class="font-semibold hover:underline" :aria-expanded="showConflicts" @click="showConflicts = !showConflicts">
+        <div v-if="conflictingVisitCount" class="conflict-bar flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-sm">
+          <span class="font-semibold">
             <i class="fas fa-exclamation-triangle mr-1" aria-hidden="true"></i>
-            {{ conflictEvents.length }} visitas con solapamientos
-          </button>
-          <ul v-if="showConflicts" class="mt-2 space-y-1">
-            <li v-for="event in conflictEvents" :key="event.id">
-              <button type="button" class="text-left hover:underline" @click="showAgendaVisit(event)">
-                {{ new Date(event.start).toLocaleString('es-CO', { dateStyle: 'short', timeStyle: 'short' }) }} · {{ event.title }}
-              </button>
-            </li>
-          </ul>
+            {{ conflictingVisitCount }} {{ conflictingVisitCount === 1 ? 'visita con solapamiento' : 'visitas con solapamientos' }}
+          </span>
+          <button type="button" class="rounded-md border border-current px-2.5 py-1 text-xs font-bold hover:underline"
+            aria-haspopup="dialog" @click="conflictDialog?.showModal()">Revisar solapamientos</button>
         </div>
 
         <!-- Vista MES -->
@@ -1595,6 +1611,40 @@ const handleQuickComplete = (visit: Visit) => {
       </div>
     </div>
 
+    <dialog ref="conflictDialog" class="planning-panel conflict-dialog" aria-labelledby="conflict-title">
+      <div class="flex max-h-[85dvh] flex-col">
+        <header class="flex items-start justify-between gap-3 border-b border-[var(--shell-border)] p-4 sm:p-5">
+          <div>
+            <h2 id="conflict-title" class="text-lg font-extrabold">Visitas con solapamientos</h2>
+            <p class="mt-1 text-sm text-[var(--shell-muted)]">
+              {{ visibleConflictPairs.length }} {{ visibleConflictPairs.length === 1 ? 'cruce detectado' : 'cruces detectados' }} para las visitas de la vista actual.
+            </p>
+          </div>
+          <button type="button" aria-label="Cerrar solapamientos" class="rounded-md border border-[var(--shell-border)] px-3 py-1.5"
+            @click="conflictDialog?.close()">×</button>
+        </header>
+        <div class="min-h-0 space-y-3 overflow-y-auto p-4 sm:p-5">
+          <p v-if="!visibleConflictPairs.length" class="text-sm text-[var(--shell-muted)]">No hay cruces en esta vista.</p>
+          <article v-for="pair in visibleConflictPairs" :key="pair.visits[0].id + '/' + pair.visits[1].id"
+            class="rounded-xl border border-[var(--shell-border)] p-3">
+            <p class="conflict-label mb-2 break-words text-sm font-bold">
+              <i class="fas fa-user-clock mr-1" aria-hidden="true"></i>{{ pair.technicians.join(', ') }}
+            </p>
+            <div class="grid gap-2 sm:grid-cols-2">
+              <button v-for="visit in pair.visits" :key="visit.id" type="button"
+                class="min-w-0 rounded-lg border border-[var(--shell-border)] bg-[var(--shell-input)] p-3 text-left hover:border-[var(--planning-accent)]"
+                @click="openConflictVisit(visit)">
+                <span class="block break-words text-sm font-bold">{{ visit.title }}</span>
+                <span class="mt-1 block text-xs text-[var(--shell-muted)]">{{ conflictDateFormatter.format(visit.start) + ' – ' + conflictDateFormatter.format(visit.end) }}</span>
+                <span class="mt-1 block break-words text-xs text-[var(--shell-muted)]">{{ eventLocation(visit.extendedProps) }} · {{ visit.extendedProps.tipo_visita }}</span>
+                <span class="mt-2 block text-xs font-bold underline">Ver detalle</span>
+              </button>
+            </div>
+          </article>
+        </div>
+      </div>
+    </dialog>
+
     <dialog ref="externalDialog" class="planning-panel external-dialog" aria-labelledby="external-title">
       <header class="external-heading flex items-start justify-between gap-3 p-4">
         <div><p class="text-xs text-[var(--shell-muted)]">Google Calendar</p><h2 id="external-title" class="text-lg font-bold">{{ externalEvent?.title }}</h2></div>
@@ -1656,7 +1706,8 @@ const handleQuickComplete = (visit: Visit) => {
 
 <style scoped>
 .external-dialog { width: min(32rem, calc(100vw - 2rem)); margin: auto; padding: 0; color: var(--shell-text); overflow: hidden; }
-.external-dialog::backdrop { background: #0009; }
+.conflict-dialog { width: min(48rem, calc(100vw - 2rem)); margin: auto; padding: 0; color: var(--shell-text); overflow: hidden; }
+.external-dialog::backdrop, .conflict-dialog::backdrop { background: #0009; }
 .external-heading { border-bottom: 1px solid var(--shell-border); background: linear-gradient(115deg, var(--planning-tint), var(--shell-surface) 72%); }
 
 .planning-page { color: var(--shell-text); --planning-accent: #b8000b; --planning-tint: #fff0f1; --planning-warning: #794300; }
