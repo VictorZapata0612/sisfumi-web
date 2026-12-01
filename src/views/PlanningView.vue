@@ -7,6 +7,8 @@ import { useAuthStore } from '@/stores/auth'
 import { useSettingsStore } from '@/stores/settings'
 import { storeToRefs } from 'pinia'
 import VisitFormModal from '@/components/VisitFormModal.vue'
+import PlanningDayAgenda from '@/components/PlanningDayAgenda.vue'
+import PlanningVisitDetails from '@/components/PlanningVisitDetails.vue'
 import { useToast } from '@/composables/useToast'
 import { useDialog } from '@/composables/useDialog'
 import { useRoute, useRouter } from 'vue-router'
@@ -46,8 +48,13 @@ const selectedZone = ref('Todos')
 const selectedTechnician = ref('todos')
 const calendarStatus = ref('')
 const locationFilter = ref('')
+const visitSearch = ref('')
 const dayEventsStatusFilter = ref<'Todos' | 'Programada' | 'Realizada' | 'Cancelada'>('Todos')
-const calendarView = ref<'month' | 'week' | 'day' | 'agenda'>('month')
+type CalendarView = 'month' | 'week' | 'day' | 'agenda'
+const calendarView = ref<CalendarView>('month')
+const viewPreferenceKey = () => 'sisfumi:planning:view:' + (authStore.user?.uid ?? 'default')
+const defaultZone = () => authStore.userRole?.startsWith('Coordinador') ? authStore.userZone || 'Todos' : 'Todos'
+const initialSlot = ref<{ date: string; time: string; technician: string | null } | null>(null)
 const selectedCalendarUid = ref('internal')
 
 const showCreateModal = ref(false)
@@ -60,6 +67,32 @@ const externalDialog = ref<HTMLDialogElement>()
 const selectedVisitIds = ref<string[]>([])
 const isAssigning = ref(false)
 const isSavingVisit = ref(false)
+const lastMove = ref<{ id: string; destination: string } | null>(null)
+const calendarSyncStatus = ref<'pending' | 'synced' | 'retryable' | 'missing' | 'not-required' | 'linked' | 'unknown'>('pending')
+const checkingCalendarSync = ref(false)
+const syncMessages = {
+  linked: 'Evento vinculado a Google Calendar.',
+  pending: 'Google Calendar está procesando el cambio.',
+  synced: 'Cambio confirmado en Google Calendar.',
+  retryable: 'Google Calendar aún no confirma el cambio. Puedes reintentar.',
+  missing: 'El evento figura como eliminado en Google Calendar.',
+  'not-required': 'La visita quedó fuera de la sincronización automática.',
+  unknown: 'SisFumi guardó el cambio. No se pudo consultar Google Calendar.',
+}
+
+async function refreshMoveSync(retry = false) {
+  const move = lastMove.value
+  if (!move || checkingCalendarSync.value) return
+  checkingCalendarSync.value = true
+  try {
+    const status = await planningStore.checkVisitCalendarSync(move.id, retry)
+    if (lastMove.value === move) calendarSyncStatus.value = status || 'unknown'
+  } catch {
+    if (lastMove.value === move) calendarSyncStatus.value = 'unknown'
+  } finally {
+    checkingCalendarSync.value = false
+  }
+}
 const isCompleting = ref<string | null>(null)
 
 // --- Estados UI ---
@@ -82,6 +115,12 @@ const handleCalendarChange = () => {
 }
 
 onMounted(() => {
+  try {
+    const preferred = localStorage.getItem(viewPreferenceKey())
+    if (preferred === 'month' || preferred === 'week' || preferred === 'day' || preferred === 'agenda') {
+      calendarView.value = preferred
+    }
+  } catch { /* La agenda funciona sin almacenamiento local. */ }
   const requestedDate = route.query.date
   if (typeof requestedDate === 'string') {
     const parsedDate = new Date(requestedDate)
@@ -162,14 +201,39 @@ const daysInWeek = computed(() => {
   return weekDays
 })
 
+const normalizeSearch = (value: string) => value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim()
+const eventLocation = (visit?: Partial<Visit>) => visit?.sucursal || visit?.ubicacion || 'Sede Principal'
+const locations = computed(() => [...new Set(allCalendarEvents.value
+  .filter(event => event.source === 'internal').map(event => eventLocation(event.extendedProps as Visit)))]
+  .sort((a, b) => a.localeCompare(b, 'es')))
+const calendarFilters = computed(() => [
+  { label: 'Zona', value: selectedZone.value === 'Todos' ? '' : selectedZone.value, clear: () => {
+    if (selectedZone.value === defaultZone()) return
+    selectedZone.value = defaultZone()
+    loadData()
+  }, removable: selectedZone.value !== defaultZone() },
+  { label: 'Técnico', value: selectedTechnician.value === 'todos' ? '' : selectedTechnician.value, clear: () => { selectedTechnician.value = 'todos' }, removable: true },
+  { label: 'Sede', value: locationFilter.value, clear: () => { locationFilter.value = '' }, removable: true },
+  { label: 'Estado', value: calendarStatus.value, clear: () => { calendarStatus.value = '' }, removable: true },
+].filter(filter => filter.value))
+
+function clearCalendarFilters() {
+  calendarFilters.value.forEach(filter => filter.clear())
+  visitSearch.value = ''
+  dayEventsStatusFilter.value = 'Todos'
+}
+
 const visibleEvents = computed(() => {
-  const location = locationFilter.value.trim().toLocaleLowerCase('es-CO')
+  const location = locationFilter.value
+  const terms = normalizeSearch(visitSearch.value).split(/\s+/).filter(Boolean)
   return allCalendarEvents.value.filter((event) => {
-    if (event.source === 'google') return !calendarStatus.value && !location
-    const visit = event.extendedProps
+    if (event.source === 'google') return !calendarStatus.value && !location &&
+      selectedTechnician.value === 'todos' && terms.every(term => normalizeSearch(event.title).includes(term))
+    const visit = event.extendedProps as Visit
+    const searchable = normalizeSearch([event.title, visit?.nombre_cliente, eventLocation(visit), visit?.ubicacion, visit?.tipo_visita].join(' '))
     return (selectedTechnician.value === 'todos' || visit?.fumigadores_asignados?.includes(selectedTechnician.value)) &&
       (!calendarStatus.value || visit?.estado_visita === calendarStatus.value) &&
-      (!location || visit?.ubicacion?.toLocaleLowerCase('es-CO').includes(location))
+      (!location || eventLocation(visit) === location) && terms.every(term => searchable.includes(term))
   }).sort((a, b) => new Date(a.start).getTime() - new Date(b.start).getTime())
 })
 
@@ -189,41 +253,77 @@ const eventsByDay = computed(() => {
   return days
 })
 
+const operationalDays = computed(() => {
+  const result = new Map<string, { scheduled: number; completed: number; unassigned: number; minutes: number }>()
+  for (const [key, events] of eventsByDay.value) {
+    const totals = { scheduled: 0, completed: 0, unassigned: 0, minutes: 0 }
+    for (const event of events) {
+      if (event.source !== 'internal') continue
+      const visit = event.extendedProps as Visit
+      if (visit.estado_visita === 'Realizada') totals.completed++
+      if (visit.estado_visita !== 'Programada') continue
+      totals.scheduled++
+      if (!visit.fumigadores_asignados?.length) totals.unassigned++
+      totals.minutes += Math.max(0, (+new Date(event.end) - +new Date(event.start)) / 60000)
+    }
+    result.set(key, totals)
+  }
+  return result
+})
+
+function workloadLabel(minutes: number) {
+  const whole = Math.round(minutes)
+  return [Math.floor(whole / 60) ? Math.floor(whole / 60) + ' h' : '', whole % 60 ? whole % 60 + ' min' : ''].filter(Boolean).join(' ') || '0 h'
+}
+
+type ConflictVisit = { id: string; title: string; start: Date; end: Date; extendedProps: Visit }
+const conflictDialog = ref<HTMLDialogElement>()
 const conflictPairs = computed(() => {
-  const pairs: Array<{ first: any; second: any; technicians: string[]; overlapStart: Date; overlapEnd: Date }> = []
+  const activeByTechnician = new Map<string, ConflictVisit[]>()
+  const pairs = new Map<string, { visits: [ConflictVisit, ConflictVisit]; technicians: string[] }>()
   const events = allCalendarEvents.value
-    .filter((event) => event.source === 'internal' && event.extendedProps?.estado_visita === 'Programada' && event.end)
-    .sort((a, b) => new Date(a.start).getTime() - new Date(b.start).getTime())
-  for (let i = 0; i < events.length; i++) {
-    const first = events[i]
-    const firstStart = new Date(first.start).getTime()
-    const firstEnd = new Date(first.end!).getTime()
-    for (let j = i + 1; j < events.length; j++) {
-      const second = events[j]
-      const secondStart = new Date(second.start).getTime()
-      if (secondStart >= firstEnd) break
-      const secondEnd = new Date(second.end!).getTime()
-      const firstGroup = first.extendedProps?.visitGroupId
-      const secondGroup = second.extendedProps?.visitGroupId
-      if (firstGroup && firstGroup === secondGroup) continue
-      const technicians = (first.extendedProps?.fumigadores_asignados ?? []).filter((name: string) =>
-        (second.extendedProps?.fumigadores_asignados ?? []).includes(name))
-      if (technicians.length && Math.min(firstEnd, secondEnd) > Math.max(firstStart, secondStart)) {
-        pairs.push({ first, second, technicians, overlapStart: new Date(Math.max(firstStart, secondStart)), overlapEnd: new Date(Math.min(firstEnd, secondEnd)) })
+    .filter(event => event.source === 'internal' && event.extendedProps?.estado_visita === 'Programada' && +event.end > +event.start)
+    .sort((a, b) => +a.start - +b.start || a.id.localeCompare(b.id)) as ConflictVisit[]
+
+  for (const visit of events) {
+    for (const technician of new Set(visit.extendedProps.fumigadores_asignados || [])) {
+      if (!technician?.trim()) continue
+      const overlapping = (activeByTechnician.get(technician) || []).filter(other => +other.end > +visit.start)
+      for (const other of overlapping) {
+        const key = other.id + '/' + visit.id
+        const pair = pairs.get(key) || { visits: [other, visit], technicians: [] }
+        pair.technicians.push(technician)
+        pairs.set(key, pair)
       }
+      overlapping.push(visit)
+      activeByTechnician.set(technician, overlapping)
     }
   }
-  return pairs
+  return [...pairs.values()]
 })
-const conflictIds = computed(() => new Set(conflictPairs.value.flatMap(({ first, second }) => [first.id, second.id])))
-const conflictEvents = computed(() => {
-  const events = calendarView.value === 'day' ? selectedDateEvents.value
+
+const visibleConflictIds = computed(() => {
+  const events = calendarView.value === 'day' ? filteredSelectedDateEvents.value
     : calendarView.value === 'week' ? daysInWeek.value.flatMap(({ date }) => eventsByDay.value.get(date.toDateString()) ?? [])
       : agendaEvents.value
-  const ids = new Set(events.map((event) => event.id))
-  return conflictPairs.value.filter(({ first, second }) => ids.has(first.id) && ids.has(second.id))
+  return new Set(events.map(event => event.id))
 })
-const showConflicts = ref(false)
+
+const visibleConflictPairs = computed(() => conflictPairs.value.filter(pair =>
+  pair.visits.some(visit => visibleConflictIds.value.has(visit.id)),
+))
+const conflictingVisitCount = computed(() => new Set(visibleConflictPairs.value.flatMap(pair =>
+  pair.visits.filter(visit => visibleConflictIds.value.has(visit.id)).map(visit => visit.id),
+)).size)
+const conflictDateFormatter = new Intl.DateTimeFormat('es-CO', {
+  timeZone: 'America/Bogota', dateStyle: 'medium', timeStyle: 'short',
+})
+
+function openConflictVisit(visit: ConflictVisit) {
+  conflictDialog.value?.close()
+  showAgendaVisit(visit)
+}
+
 
 const isToday = (day: Date) => {
   const today = new Date()
@@ -341,7 +441,12 @@ const loadData = () => {
   )
 }
 
-watch(calendarView, loadData)
+watch(calendarView, () => {
+  try {
+    localStorage.setItem(viewPreferenceKey(), calendarView.value)
+  } catch { /* La preferencia queda en esta sesión. */ }
+  loadData()
+})
 
 watch(
   () => planningStore.lastSyncUpdate,
@@ -423,8 +528,16 @@ const goToToday = () => {
 }
 
 const openCreateModal = () => {
+  if (!authStore.canAccess('planeacion', 'create')) return
+  initialSlot.value = null
   editingVisit.value = null
   showCreateModal.value = true
+}
+
+function createFromSlot(start: Date, technician: string | null) {
+  openCreateModal()
+  if (!showCreateModal.value) return
+  initialSlot.value = { date: colombiaDate.format(start), time: visitTimeFormatter.format(start), technician }
 }
 
 function showGoogleEventDetails(event: any) {
@@ -459,6 +572,51 @@ const openEditModal = (event: any) => {
   showEditModal.value = true
 }
 
+const focusedVisitId = ref<string | null>(null)
+const focusedVisit = computed(() =>
+  planningStore.monthlyVisits.find(visit => visit.id === focusedVisitId.value) ??
+  planningStore.pendingVisits.find(visit => visit.id === focusedVisitId.value),
+)
+const focusedEvent = computed(() =>
+  allCalendarEvents.value.find(event => event.source === 'internal' && event.id === focusedVisitId.value),
+)
+const focusedRange = computed(() => {
+  if (focusedEvent.value) return formatVisitRange(focusedEvent.value)
+  const visit = focusedVisit.value
+  if (!visit) return ''
+  const start = new Date(visit.fecha_visita)
+  return formatVisitRange({ start, end: new Date(+start + (visit.duracion_minutos || 60) * 60_000) })
+})
+
+function showAgendaVisit(event: { id: string; source?: 'internal' | 'google' }) {
+  if (event.source === 'google') {
+    openEditModal(event)
+    return
+  }
+  showDayDetailsModal.value = false
+  hoveredDay.value = null
+  focusedVisitId.value = event.id
+}
+
+function editFocusedVisit() {
+  const visit = focusedEvent.value ?? focusedVisit.value
+  if (visit) openEditModal(visit)
+}
+
+function previewAgendaMove(event: { id: string; start: Date; end: Date; extendedProps?: Partial<Visit> }, start: Date, names: string[]) {
+  if (!authStore.canAccess('planeacion', 'edit') || planningStore.loading || !event.extendedProps) return
+  openEditModal({
+    ...event,
+    start,
+    end: new Date(+start + (+event.end - +event.start)),
+    extendedProps: {
+      ...event.extendedProps,
+      fecha_visita: start.toISOString(),
+      fumigadores_asignados: names,
+    },
+  })
+}
+
 watch(
   () => [route.query.visitIdToOpen, planningStore.monthlyVisits, planningStore.pendingVisits],
   ([visitId]) => {
@@ -476,13 +634,37 @@ watch(
   { immediate: true },
 )
 
+const originalVisit = computed(() => {
+  const id = editingVisit.value?.id
+  return planningStore.monthlyVisits.find(visit => visit.id === id) ||
+    planningStore.pendingVisits.find(visit => visit.id === id) || null
+})
+
 const handleSaveVisit = async (visitData: any) => {
   if (isSavingVisit.value) return
   isSavingVisit.value = true
   try {
-    const visits = Array.isArray(visitData) ? visitData : [visitData]
-    for (const visit of visits) await planningStore.saveVisit(visit) // @ts-ignore
-    showToast({ title: 'Éxito', message: visits.length > 1 ? `Se guardaron ${visits.length} visitas, una por sucursal.` : 'Visita guardada correctamente.', type: 'success' })
+    const original = originalVisit.value
+    const start = new Date(visitData.fecha_visita)
+    const duration = Number(visitData.duracion_minutos) || 60
+    const names: string[] = visitData.fumigadores_asignados || []
+    const moved = original && (
+      +new Date(original.fecha_visita) !== +start ||
+      (original.duracion_minutos || 60) !== duration ||
+      JSON.stringify([...(original.fumigadores_asignados || [])].sort()) !== JSON.stringify([...names].sort()) ||
+      original.ubicacion !== visitData.ubicacion
+    )
+    await planningStore.saveVisit(visitData)
+    if (moved) {
+      const end = new Date(+start + duration * 60000)
+      lastMove.value = {
+        id: visitData.id,
+        destination: [visitDayFormatter.format(start), formatVisitRange({ start, end }), eventLocation(visitData), names.join(', ') || 'Sin técnico'].join(' · '),
+      }
+      calendarSyncStatus.value = 'pending'
+      void refreshMoveSync()
+    }
+    showToast({ title: 'Éxito', message: 'Visita guardada correctamente.', type: 'success' })
     showCreateModal.value = false
     showEditModal.value = false
     loadData()
@@ -529,14 +711,15 @@ const handleDeleteVisit = async (visitId: string) => {
 }
 
 const handleBatchAssign = () => {
+  if (isAssigning.value || !selectedVisitIds.value.length || !authStore.canAccess('planeacion', 'edit')) return
   const selectedTechnicians: string[] = []
   const visitIds = [...selectedVisitIds.value]
   showDialog({
     appearance: 'planning',
-    title: 'Asignar Técnicos en Bloque',
-    message: `Selecciona los técnicos para asignar a las ${selectedVisitIds.value.length} visitas.`,
+    title: 'Reasignar visitas seleccionadas',
+    message: `Los técnicos elegidos reemplazarán la asignación de las ${visitIds.length} visitas seleccionadas. Se conservarán sus horarios.`,
     isConfirmation: true,
-    confirmationText: 'Asignar',
+    confirmationText: 'Guardar asignación',
     technicianSelection: {
       available: technicians.value,
       selected: selectedTechnicians,
@@ -581,6 +764,92 @@ const hideTooltip = () => {
   tooltipTimeout.value = window.setTimeout(() => {
     hoveredDay.value = null
   }, 200)
+}
+
+const isCompletingDay = ref(false)
+const colombiaDate = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'America/Bogota', year: 'numeric', month: '2-digit', day: '2-digit',
+})
+const selectedDayKey = computed(() => {
+  const date = selectedDate.value
+  if (!date) return null
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return `${date.getFullYear()}-${month}-${day}`
+})
+watch([selectedDayKey, selectedZone, selectedCalendarUid, selectedTechnician, locationFilter, calendarStatus, visitSearch, dayEventsStatusFilter, calendarView], () => {
+  selectedVisitIds.value = []
+  focusedVisitId.value = null
+})
+
+const scheduledDayCount = computed(() => planningStore.monthlyVisits.filter(visit =>
+  visit.estado_visita === 'Programada' && visit.zona &&
+  (selectedZone.value === 'Todos' || visit.zona === selectedZone.value) &&
+  colombiaDate.format(new Date(visit.fecha_visita)) === selectedDayKey.value,
+).length)
+const canCompleteDay = computed(() => authStore.canAccess('planeacion', 'edit') && scheduledDayCount.value > 0)
+
+const isPreviewingDay = ref(false)
+
+async function handleCompleteDay() {
+  const date = selectedDayKey.value
+  const selected = selectedDate.value
+  if (!date || !selected || !canCompleteDay.value || isPreviewingDay.value || isCompletingDay.value || planningStore.loading) return
+  const zone = selectedZone.value
+  const dayLabel = selected.toLocaleDateString('es-CO', { dateStyle: 'long' })
+  isPreviewingDay.value = true
+  let review
+  try {
+    review = await planningStore.previewVisitsByDay(date, zone)
+    if (!Array.isArray(review.visitIds) || !Number.isInteger(review.unassignedCount)) {
+      throw new Error('La respuesta de Firebase no incluye la revisión previa.')
+    }
+  } catch (error: unknown) {
+    showToast({
+      title: 'No se pudo revisar el cierre del día',
+      message: error instanceof Error ? error.message : 'Intenta nuevamente.',
+      type: 'error',
+    })
+    return
+  } finally {
+    isPreviewingDay.value = false
+  }
+  if (date !== selectedDayKey.value || zone !== selectedZone.value) return
+  const { visitIds, unassignedCount } = review
+  if (!visitIds.length) {
+    showToast({ title: 'Sin visitas programadas', message: 'La fecha y la zona elegidas ya están al día.', type: 'info' })
+    loadData()
+    return
+  }
+  showDialog({
+    appearance: 'planning',
+    title: 'Marcar visitas del día como realizadas',
+    message: `Fecha: ${dayLabel}. Zona: ${zone === 'Todos' ? 'Todas las zonas disponibles' : zone}. Visitas por marcar como realizadas: ${visitIds.length}. Sin técnico: ${unassignedCount}. Las visitas sin técnico también se incluyen.`,
+    isConfirmation: true,
+    confirmationText: 'Marcar como realizadas',
+    async onConfirm() {
+      if (isCompletingDay.value) return
+      isCompletingDay.value = true
+      try {
+        const count = await planningStore.completeVisitsByDay(date, zone, visitIds)
+        showToast({
+          title: count ? 'Visitas actualizadas' : 'Sin visitas pendientes',
+          message: count === 1 ? 'Se marcó 1 visita como realizada.'
+            : count ? `Se marcaron ${count} visitas como realizadas.` : 'Ya no hay visitas programadas para este día.',
+          type: count ? 'success' : 'info',
+        })
+      } catch (error: unknown) {
+        showToast({
+          title: 'No se pudo completar la operación',
+          message: error instanceof Error ? error.message : 'Revisa el estado de las visitas en Planeación.',
+          type: 'error',
+        })
+      } finally {
+        loadData()
+        isCompletingDay.value = false
+      }
+    },
+  })
 }
 
 const handleQuickComplete = (visit: Visit) => {
@@ -630,9 +899,16 @@ const handleQuickComplete = (visit: Visit) => {
         <p class="text-sm text-[var(--shell-muted)] mt-1">Gestión de agenda y rutas</p>
       </div>
 
+        <button v-if="authStore.canAccess('planeacion', 'create')"
+          @click="openCreateModal"
+          class="planning-primary shrink-0"
+        >
+          <i class="fas fa-plus mr-2"></i>Nueva Visita
+        </button>
+
       <!-- Botonera Acciones en Bloque -->
       <div
-        v-if="selectedVisitIds.length > 0"
+        v-if="selectedVisitIds.length > 0 && authStore.canAccess('planeacion', 'edit')"
         class="flex items-center gap-2 bg-blue-900/30 p-2 rounded-lg border border-blue-500/50 w-full md:w-auto justify-between"
       >
         <span class="text-sm font-bold text-blue-200 px-2"
@@ -645,17 +921,23 @@ const handleQuickComplete = (visit: Visit) => {
             :disabled="isAssigning"
           >
             <i v-if="isAssigning" class="fas fa-spinner fa-spin mr-1"></i>
-            <i v-else class="fas fa-users mr-1"></i> Asignar
+            <i v-else class="fas fa-users mr-1"></i> Reasignar seleccionadas
           </button>
-          <button @click="selectedVisitIds = []" class="btn btn-icon btn-danger text-xs py-1.5">
+          <button type="button" aria-label="Limpiar selección de visitas" @click="selectedVisitIds = []" class="btn btn-icon btn-danger text-xs py-1.5">
             <i class="fas fa-times"></i>
           </button>
         </div>
       </div>
 
       <!-- Filtros Responsivos -->
-      <div class="planning-panel flex w-full flex-wrap items-center gap-3 p-3">
-        <select v-model="selectedZone" aria-label="Zona" @change="loadData" class="input-field-dark text-sm py-1.5 w-full sm:w-auto">
+      <div class="planning-panel planning-filters w-full p-3">
+        <input v-model="visitSearch" type="search" aria-label="Buscar visitas"
+          class="input-field-dark  text-sm" placeholder="Buscar cliente, sede o servicio" />
+        <select
+          v-model="selectedZone" aria-label="Zona"
+          @change="loadData"
+          class="input-field-dark text-sm py-1.5 w-full sm:w-auto"
+        >
           <option value="Todos">Todas las Zonas</option>
           <option v-for="zone in settingsStore.businessData.businessZones" :key="zone.name" :value="zone.name">{{ zone.name }}</option>
         </select>
@@ -690,15 +972,44 @@ const handleQuickComplete = (visit: Visit) => {
           </select>
         </div>
 
-        <button
-          @click="openCreateModal"
-          class="planning-primary w-full sm:w-auto"
-        >
-          <i class="fas fa-plus mr-2"></i>Nueva Visita
-        </button>
+
+        <select v-model="locationFilter" aria-label="Sede" class="input-field-dark text-sm">
+          <option value="">Todas las sedes</option>
+          <option v-if="locationFilter && !locations.includes(locationFilter)" :value="locationFilter">{{ locationFilter }}</option>
+          <option v-for="location in locations" :key="location" :value="location">{{ location }}</option>
+        </select>
+        <select v-model="calendarStatus" aria-label="Estado de la visita" class="input-field-dark text-sm">
+          <option value="">Todos los estados</option>
+          <option v-for="status in ['Programada', 'Realizada', 'Cancelada']" :key="status">{{ status }}</option>
+        </select>
+
+      </div>
+      <div v-if="calendarFilters.length || visitSearch" class="flex w-full flex-wrap items-center gap-2">
+        <template v-for="filter in calendarFilters" :key="filter.label">
+          <button v-if="filter.removable" type="button" class="day-count rounded-full px-2 py-1 text-xs"
+            :aria-label="'Quitar filtro de ' + filter.label" @click="filter.clear()">
+            {{ filter.label }}: {{ filter.value }} <span aria-hidden="true">×</span>
+          </button>
+          <span v-else class="text-xs text-[var(--shell-muted)]">{{ filter.label }}: {{ filter.value }}</span>
+        </template>
+        <button v-if="visitSearch || calendarFilters.some(filter => filter.removable)" type="button"
+          class="text-xs font-semibold text-[#b8000b] underline dark:text-red-400" @click="clearCalendarFilters">Limpiar filtros</button>
       </div>
     </header>
 
+    <section v-if="lastMove" class="planning-panel flex flex-wrap items-center gap-3 p-3 text-sm" aria-label="Resultado de la reprogramación">
+      <div class="min-w-0 flex-1 break-words" role="status">
+        <p class="font-bold">Movimiento guardado · {{ lastMove.destination }}</p>
+        <p class="text-xs text-[var(--shell-muted)]">{{ syncMessages[calendarSyncStatus] }}</p>
+      </div>
+      <button v-if="calendarSyncStatus === 'retryable'" type="button" class="planning-primary"
+        :disabled="checkingCalendarSync" @click="refreshMoveSync(true)">Reintentar sincronización</button>
+      <button v-else-if="calendarSyncStatus === 'pending' || calendarSyncStatus === 'unknown'" type="button"
+        class="text-xs font-bold underline" :disabled="checkingCalendarSync" @click="refreshMoveSync()">
+        {{ checkingCalendarSync ? 'Consultando…' : 'Comprobar sincronización' }}
+      </button>
+      <button type="button" aria-label="Cerrar resultado de la reprogramación" class="px-2 py-1" @click="lastMove = null">×</button>
+    </section>
     <div v-if="planningStore.loading" role="status" class="text-sm text-[var(--shell-muted)]">
       Cargando visitas…
     </div>
@@ -716,7 +1027,7 @@ const handleQuickComplete = (visit: Visit) => {
     </p>
 
     <!-- Contenido Principal (Grid Adaptable) -->
-    <main class="grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-[minmax(0,2.15fr)_minmax(0,1fr)]">
+    <main class="planning-layout">
       <!-- Columna Izquierda: Calendario -->
       <div
         class="planning-panel calendar-panel flex min-w-0 flex-col overflow-hidden"
@@ -789,22 +1100,13 @@ const handleQuickComplete = (visit: Visit) => {
           </button>
         </div>
 
-        <div v-if="conflictEvents.length" class="conflict-panel">
-          <button type="button" class="conflict-summary" :aria-expanded="showConflicts" @click="showConflicts = !showConflicts">
-            <span class="conflict-icon"><i class="fas fa-exclamation-triangle" aria-hidden="true"></i></span>
-            <span class="min-w-0 flex-1 text-left"><strong>{{ conflictEvents.length }} cruces de horario</strong><span class="conflict-subtitle">{{ new Set(conflictEvents.flatMap(pair => pair.technicians)).size }} técnicos están asignados a visitas coincidentes. Revisa los detalles antes de confirmar.</span></span>
-            <i class="fas" :class="showConflicts ? 'fa-chevron-up' : 'fa-chevron-down'" aria-hidden="true"></i>
-          </button>
-          <div v-if="showConflicts" class="conflict-list">
-            <article v-for="pair in conflictEvents" :key="`${pair.first.id}-${pair.second.id}`" class="conflict-card">
-              <div class="conflict-card-heading"><span class="conflict-date">{{ pair.overlapStart.toLocaleDateString('es-CO', { weekday: 'short', day: 'numeric', month: 'short' }) }}</span><span class="conflict-duration">Cruce {{ pair.overlapStart.toLocaleTimeString('es-CO', { hour: 'numeric', minute: '2-digit' }) }}–{{ pair.overlapEnd.toLocaleTimeString('es-CO', { hour: 'numeric', minute: '2-digit' }) }}</span></div>
-              <p class="conflict-technician"><i class="fas fa-user-hard-hat" aria-hidden="true"></i> {{ pair.technicians.join(', ') }}</p>
-              <div class="conflict-visits">
-                <button type="button" class="conflict-visit" @click="openEditModal(pair.first)"><span>{{ pair.first.title || 'Cliente sin nombre' }}</span><span>{{ new Date(pair.first.start).toLocaleTimeString('es-CO', { hour: 'numeric', minute: '2-digit' }) }}–{{ new Date(pair.first.end).toLocaleTimeString('es-CO', { hour: 'numeric', minute: '2-digit' }) }}</span></button>
-                <button type="button" class="conflict-visit" @click="openEditModal(pair.second)"><span>{{ pair.second.title || 'Cliente sin nombre' }}</span><span>{{ new Date(pair.second.start).toLocaleTimeString('es-CO', { hour: 'numeric', minute: '2-digit' }) }}–{{ new Date(pair.second.end).toLocaleTimeString('es-CO', { hour: 'numeric', minute: '2-digit' }) }}</span></button>
-              </div>
-            </article>
-          </div>
+        <div v-if="conflictingVisitCount" class="conflict-bar flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-sm">
+          <span class="font-semibold">
+            <i class="fas fa-exclamation-triangle mr-1" aria-hidden="true"></i>
+            {{ conflictingVisitCount }} {{ conflictingVisitCount === 1 ? 'visita con solapamiento' : 'visitas con solapamientos' }}
+          </span>
+          <button type="button" class="rounded-md border border-current px-2.5 py-1 text-xs font-bold hover:underline"
+            aria-haspopup="dialog" @click="conflictDialog?.showModal()">Revisar solapamientos</button>
         </div>
 
         <!-- Vista MES -->
@@ -822,79 +1124,55 @@ const handleQuickComplete = (visit: Visit) => {
           </div>
 
           <!-- Grid Días -->
-          <div class="grid grid-cols-7">
+          <div class="month-grid grid grid-cols-7">
             <div
               v-for="(day, index) in calendarGridDays"
               :key="index"
-              role="button" tabindex="0"
-              :aria-label="day.date.toLocaleDateString('es-CO', { dateStyle: 'full' }) + ' · ' + (eventsByDay.get(day.date.toDateString())?.length ?? 0) + ' eventos'"
-              @keydown.enter.prevent="selectDay(day)" @keydown.space.prevent="selectDay(day)"
               @click="selectDay(day)"
               @mouseenter="showTooltip($event, day)"
               @mouseleave="hideTooltip"
-              class="relative border-b border-r border-[var(--shell-border)] min-h-[64px] md:min-h-[94px] p-1 md:p-2 cursor-pointer transition-colors hover:bg-[var(--shell-input)] flex flex-col"
+              class="month-cell min-w-0 cursor-pointer"
               :class="{
                 'bg-[var(--shell-input)]': !day.isCurrentMonth,
                 'ring-1 ring-inset ring-[#d60000]/50 bg-red-900/10':
                   selectedDate?.toDateString() === day.date.toDateString(),
               }"
             >
-              <span
-                class="text-xs font-bold w-6 h-6 flex items-center justify-center rounded-full mb-1"
+              <button type="button" @click.stop="selectDay(day)"
+              :aria-label="day.date.toLocaleDateString('es-CO', { dateStyle: 'full' }) + ' · ' + (eventsByDay.get(day.date.toDateString())?.length ?? 0) + ' eventos'"
+                class="text-sm font-bold size-7 grid place-items-center rounded-full mb-1"
                 :class="isToday(day.date) ? 'bg-[#d60000] text-white shadow-lg' : 'text-[var(--shell-muted)]'"
               >
                 {{ day.date.getDate() }}
-              </span>
+              </button>
 
               <span v-if="eventsByDay.get(day.date.toDateString())?.length" class="day-count absolute right-1 top-1.5 rounded-full px-1.5 text-[10px] font-bold sm:right-2">
                 {{ eventsByDay.get(day.date.toDateString())?.length }}
               </span>
 
-              <!-- Contenedor Eventos -->
-              <div class="min-w-0 overflow-hidden">
-                <div class="w-full">
-                  <!-- VISTA MÓVIL: Puntos/Indicadores Compactos -->
-                  <div class="md:hidden flex flex-wrap gap-1 content-start">
-                    <div
-                      v-for="event in eventsByDay.get(day.date.toDateString())?.slice(0, 8)"
-                      :key="event.id"
-                      class="w-1.5 h-1.5 rounded-full"
-                      :class="event.source === 'google' ? 'bg-yellow-500' : ''"
-                      :style="
-                        event.source !== 'google'
-                          ? { backgroundColor: getEventStyle(event).backgroundColor }
-                          : {}
-                      "
-                    ></div>
-                  </div>
-
-                  <!-- VISTA ESCRITORIO: Barras de Texto -->
-                  <div class="hidden md:flex min-w-0 flex-col gap-1 overflow-hidden">
-                    <div
-                      v-for="event in eventsByDay.get(day.date.toDateString())?.slice(0, 3)"
-                      :key="event.id"
-                      class="month-event text-[10px] px-1.5 py-0.5 rounded truncate shadow-sm border-l-2 leading-tight opacity-90 hover:opacity-100"
-                      :style="{
-                        backgroundColor:
-                          event.source === 'google'
-                            ? '#f59e0b80'
-                            : `${getEventStyle(event).backgroundColor}80`,
-                        borderColor:
-                          event.source === 'google'
-                            ? '#f59e0b'
-                            : getEventStyle(event).backgroundColor,
-                      }"
-                    >
-                      {{ event.title }}
-                    </div>
-                    <span
-                      v-if="(eventsByDay.get(day.date.toDateString())?.length || 0) > 3"
-                      class="text-[9px] text-[var(--shell-muted)] pl-1"
-                    >
-                      +{{ (eventsByDay.get(day.date.toDateString())?.length || 0) - 3 }} más
-                    </span>
-                  </div>
-                </div>
+              <div v-if="day.isCurrentMonth" class="mb-1 flex flex-wrap gap-x-1.5 gap-y-0.5 text-[10px] tabular-nums">
+                <span v-if="operationalDays.get(day.date.toDateString())?.scheduled" class="planning-status-blue" title="Visitas programadas">
+                  <i class="fas fa-calendar" aria-hidden="true"></i> <span class="sr-only">Programadas</span> {{ operationalDays.get(day.date.toDateString())?.scheduled }}
+                </span>
+                <span v-if="operationalDays.get(day.date.toDateString())?.completed" class="planning-status-green" title="Visitas realizadas">
+                  <i class="fas fa-check" aria-hidden="true"></i> <span class="sr-only">Realizadas</span> {{ operationalDays.get(day.date.toDateString())?.completed }}
+                </span>
+                <span v-if="operationalDays.get(day.date.toDateString())?.unassigned" class="text-[var(--shell-text)]" title="Visitas sin técnico">
+                  <i class="fas fa-user-slash" aria-hidden="true"></i> <span class="sr-only">Sin técnico</span> {{ operationalDays.get(day.date.toDateString())?.unassigned }}
+                </span>
+              </div>
+              <div class="month-visits">
+                <button v-for="event in eventsByDay.get(day.date.toDateString())?.slice(0, 2)"
+                  :key="event.id" type="button" class="calendar-visit"
+                  :style="{ '--visit-color': event.source === 'google' ? '#d99a31' : getEventStyle(event).backgroundColor }"
+                  @click.stop="showAgendaVisit(event)" :title="event.title + ' · ' + formatVisitRange(event)">
+                  <span class="calendar-visit-time">{{ visitTimeFormatter.format(new Date(event.start)) }}</span>
+                  <span class="calendar-visit-title">{{ event.title }}</span>
+                </button>
+                <button v-if="(eventsByDay.get(day.date.toDateString())?.length || 0) > 2" type="button"
+                  class="month-more" @click.stop="selectDay(day)">
+                  +{{ (eventsByDay.get(day.date.toDateString())?.length || 0) - 2 }} más
+                </button>
               </div>
             </div>
           </div>
@@ -924,38 +1202,44 @@ const handleQuickComplete = (visit: Visit) => {
                   {{ day.date.getDate() }}
                 </p>
               </div>
+              <div v-if="!planningStore.loading" class="space-y-0.5 border-b border-[var(--shell-border)] px-2 py-1.5 text-xs">
+                <p class="font-semibold">{{ operationalDays.get(day.date.toDateString())?.scheduled ?? 0 }} programadas</p>
+                <p class="text-[var(--shell-muted)]">{{ workloadLabel(operationalDays.get(day.date.toDateString())?.minutes ?? 0) }} de visitas</p>
+                <p v-if="operationalDays.get(day.date.toDateString())?.unassigned" class="text-[var(--shell-muted)]">{{ operationalDays.get(day.date.toDateString())?.unassigned }} sin técnico</p>
+              </div>
               <div class="p-2 space-y-2 overflow-y-auto flex-grow custom-scrollbar">
-                <div
+                <button type="button"
                   v-for="event in eventsByDay.get(day.date.toDateString())"
                   :key="event.id"
-                  @click="openEditModal(event)"
-                  class="p-2 rounded text-xs cursor-pointer text-white relative hover:brightness-110 transition-all shadow-sm"
-                  :style="getEventStyle(event)"
+                  @click="showAgendaVisit(event)"
+                  class="calendar-visit w-full"
+                  :style="{ '--visit-color': getEventStyle(event).backgroundColor }"
                 >
-                  <p class="font-bold truncate">{{ event.title }}</p>
-                  <p class="opacity-80 truncate text-[10px]">
+                  <p class="calendar-visit-title">{{ event.title }}</p>
+                  <p class="calendar-visit-time">
                     {{ formatVisitRange(event) }}
                   </p>
-                </div>
+                </button>
               </div>
             </div>
           </div>
         </div>
 
-        <section v-else-if="calendarView === 'day'" class="space-y-2 p-4" aria-label="Visitas del día">
-          <p v-if="!selectedDateEvents.length" class="py-8 text-center text-sm text-[var(--shell-muted)]">No hay visitas para este día.</p>
-          <button v-for="event in selectedDateEvents" :key="event.id" type="button"
-            class="day-event flex w-full items-start gap-3 rounded-lg border border-[var(--shell-border)] p-3 text-left"
-            @click="openEditModal(event)">
-            <time class="shrink-0 text-sm font-bold">{{ formatVisitRange(event) }}</time>
-            <span class="min-w-0 flex-1">
-              <strong class="block text-sm">{{ event.title }}</strong>
-              <span class="block text-xs text-[var(--shell-muted)]">{{ [event.extendedProps?.tipo_visita, event.extendedProps?.ubicacion, event.extendedProps?.fumigadores_asignados?.join(', ')].filter(Boolean).join(' · ') }}</span>
-            </span>
-            <span v-if="conflictIds.has(event.id)" class="conflict-label text-xs font-bold">Solapamiento</span>
-            <span v-else class="text-xs text-[var(--shell-muted)]">{{ event.extendedProps?.estado_visita || 'Google Calendar' }}</span>
+        <PlanningDayAgenda v-else-if="calendarView === 'day' && selectedDayKey"
+          v-model:selected-visit-ids="selectedVisitIds"
+          :day="selectedDayKey" :events="visibleEvents" :loaded-events="allCalendarEvents"
+          :technicians="technicians" :technician-filter="selectedTechnician"
+          :opens-at="settingsStore.workspacePreferences.operations.opensAt"
+          :closes-at="settingsStore.workspacePreferences.operations.closesAt"
+          :can-edit="authStore.canAccess('planeacion', 'edit')" :loading="planningStore.loading"
+          :can-create="authStore.canAccess('planeacion', 'create')"
+          @open="showAgendaVisit" @move="previewAgendaMove" @create="createFromSlot">
+          <button v-if="canCompleteDay || isCompletingDay" type="button"
+            class="w-full rounded-lg bg-[#b8000b] px-3 py-2 text-sm font-bold text-white disabled:opacity-60"
+            :disabled="isPreviewingDay || isCompletingDay || planningStore.loading" @click="handleCompleteDay">
+            {{ isPreviewingDay ? 'Revisando visitas…' : isCompletingDay ? 'Actualizando visitas…' : 'Revisar cierre del día' }}
           </button>
-        </section>
+        </PlanningDayAgenda>
 
         <!-- Vista AGENDA -->
         <div
@@ -990,19 +1274,16 @@ const handleQuickComplete = (visit: Visit) => {
                 }}
               </div>
               <div class="divide-y divide-[var(--shell-border)]">
-                <div
+                <button type="button"
                   v-for="event in group"
                   :key="event.id"
-                  @click="openEditModal(event)"
-                  class="p-3 hover:bg-[var(--shell-input)] cursor-pointer flex items-center gap-3 transition-colors"
+                  @click="showAgendaVisit(event)"
+                  class="flex w-full items-center gap-3 bg-[var(--shell-surface)] p-3 text-left transition-colors hover:bg-[var(--shell-input)]"
                 >
                   <div class="text-xs text-[var(--shell-muted)] w-16 text-right shrink-0">
                     <p>
                       {{
-                        new Date(event.start).toLocaleTimeString('es-CO', {
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })
+                        visitTimeFormatter.format(new Date(event.start))
                       }}
                     </p>
                   </div>
@@ -1011,12 +1292,12 @@ const handleQuickComplete = (visit: Visit) => {
                     :style="{ backgroundColor: getEventStyle(event).backgroundColor }"
                   ></div>
                   <div class="min-w-0">
-                    <p class="font-bold text-sm text-[var(--shell-text)] truncate">{{ event.title }}</p>
-                    <p class="text-xs text-[var(--shell-muted)] truncate">
+                    <p class="font-bold text-sm text-[var(--shell-text)] break-words">{{ event.title }}</p>
+                    <p class="text-xs text-[var(--shell-muted)] break-words">
                       {{ event.extendedProps?.tipo_visita || 'Evento Externo' }}
                     </p>
                   </div>
-                </div>
+                </button>
               </div>
             </div>
           </div>
@@ -1024,10 +1305,15 @@ const handleQuickComplete = (visit: Visit) => {
       </div>
 
       <!-- Columna Derecha: Panel de Detalles (Oculto en móvil, se muestra en Modal) -->
-      <div class="hidden min-w-0 flex-col gap-4 lg:flex">
+      <aside class="hidden min-w-0 flex-col gap-3 lg:sticky lg:top-3 lg:flex" aria-label="Paneles de Planeación">
+        <PlanningVisitDetails v-if="focusedVisit && !isMobile"
+          :key="focusedVisit.id" :visit="focusedVisit" :range="focusedRange"
+          :can-edit="authStore.canAccess('planeacion', 'edit')"
+          @close="focusedVisitId = null" @edit="editFocusedVisit" @saved="loadData" />
         <!-- Panel Detalles Día -->
-        <div
-          class="bg-[var(--shell-surface)] rounded-xl shadow-lg border border-[var(--shell-border)] flex flex-col flex-grow min-h-0 overflow-hidden"
+        <div v-else
+          class="bg-[var(--shell-surface)] rounded-xl border border-[var(--shell-border)] flex flex-col min-h-0 overflow-hidden"
+          style="max-height: min(62dvh, 36rem)"
         >
           <div class="p-4 border-b border-[var(--shell-border)] bg-[var(--shell-input)]">
             <h3 class="font-bold text-lg text-[var(--shell-text)]">
@@ -1039,6 +1325,12 @@ const handleQuickComplete = (visit: Visit) => {
                 })
               }}
             </h3>
+            <button v-if="canCompleteDay || isCompletingDay" type="button"
+              class="mt-3 inline-flex items-center gap-2 rounded-lg bg-[#b8000b] px-3 py-2 text-xs font-bold text-white hover:bg-[#9d0009] disabled:opacity-60"
+              :disabled="isPreviewingDay || isCompletingDay || planningStore.loading" @click="handleCompleteDay">
+              <i class="fas fa-check-double" aria-hidden="true"></i>
+              {{ isCompletingDay ? 'Actualizando visitas…' : 'Marcar visitas del día como realizadas' }}
+            </button>
             <!-- Filtros Estado -->
             <div class="flex flex-wrap gap-1 mt-3">
               <button
@@ -1070,13 +1362,14 @@ const handleQuickComplete = (visit: Visit) => {
             <div
               v-for="event in filteredSelectedDateEvents"
               :key="event.id"
-              @click="openEditModal(event)"
+              @click="showAgendaVisit(event)"
               class="bg-[var(--shell-input)] p-3 rounded-lg border border-[var(--shell-border)] hover:border-[var(--shell-border)] transition-all cursor-pointer flex gap-3 group"
             >
               <div class="pt-1">
                 <input
-                  v-if="event.source === 'internal'"
+                  v-if="event.source === 'internal' && event.extendedProps?.estado_visita === 'Programada' && authStore.canAccess('planeacion', 'edit')"
                   type="checkbox"
+                  :aria-label="'Seleccionar visita: ' + event.title"
                   :value="event.id"
                   v-model="selectedVisitIds"
                   @click.stop
@@ -1093,6 +1386,14 @@ const handleQuickComplete = (visit: Visit) => {
                   {{ event.extendedProps?.tipo_visita }} - {{ event.extendedProps?.ubicacion }}
                 </p>
 
+                <p v-if="calendarView === 'day'" class="mt-1 text-xs font-semibold">{{ formatVisitRange(event) }}</p>
+                <button v-if="calendarView === 'day' && event.source === 'internal' &&
+                  event.extendedProps?.estado_visita === 'Programada' && authStore.canAccess('planeacion', 'edit')"
+                  type="button" class="mt-2 text-xs font-semibold underline decoration-[var(--shell-border)] underline-offset-2 hover:decoration-current"
+                  @click.stop="openEditModal(event)">
+                  Reasignar o mover<span class="sr-only"> {{ event.title }}</span>
+                </button>
+                <span v-if="event.source === 'internal' && event.extendedProps?.createdBy === 'SYSTEM' && event.extendedProps?.estado_visita === 'Programada' && !event.extendedProps?.fumigadores_asignados?.length" class="mt-1 inline-block rounded bg-[var(--planning-tint)] px-2 py-0.5 text-xs text-[var(--planning-accent)]">Automática · Sin técnico</span>
                 <div
                   v-if="event.source === 'internal'"
                   class="mt-2 flex items-center justify-between"
@@ -1138,10 +1439,10 @@ const handleQuickComplete = (visit: Visit) => {
 
         <!-- Panel Urgentes -->
         <div
-          class="bg-[var(--shell-surface)] rounded-xl shadow-lg border border-[var(--shell-border)] p-4 h-64 flex flex-col"
+          class="bg-[var(--shell-surface)] rounded-xl shadow-lg border border-[var(--shell-border)] p-4 max-h-60 flex flex-col"
         >
           <h3
-            class="font-bold text-sm text-yellow-400 mb-3 uppercase tracking-wider flex items-center gap-2"
+            class="font-bold text-sm conflict-label mb-3 flex items-center gap-2"
           >
             <i class="fas fa-exclamation-triangle"></i> Pendientes Urgentes
           </h3>
@@ -1152,15 +1453,15 @@ const handleQuickComplete = (visit: Visit) => {
             <div
               v-for="visit in pendingVisits"
               :key="visit.id"
-              @click="openEditModal(visit)"
+              @click="showAgendaVisit(visit)"
               class="bg-[var(--shell-input)] p-2 rounded border-l-2 border-yellow-500 cursor-pointer hover:bg-white/10 transition-colors"
             >
               <p class="font-bold text-xs text-[var(--shell-text)]">{{ visit.nombre_cliente }}</p>
-              <p class="text-[10px] text-yellow-200/70">{{ visit.tipo_visita }}</p>
+              <p class="text-xs text-[var(--shell-muted)]">{{ visit.tipo_visita }}</p>
             </div>
           </div>
         </div>
-      </div>
+      </aside>
 
       <!-- VISITAS URGENTES (Versión Móvil - Debajo del calendario) -->
       <div class="lg:hidden bg-[var(--shell-surface)] rounded-xl p-4 border border-[var(--shell-border)]">
@@ -1172,7 +1473,7 @@ const handleQuickComplete = (visit: Visit) => {
           <div
             v-for="visit in pendingVisits"
             :key="visit.id"
-            @click="openEditModal(visit)"
+            @click="showAgendaVisit(visit)"
             class="bg-[var(--shell-input)] p-2 rounded min-w-[140px] border-l-2 border-yellow-500 shrink-0"
           >
             <p class="font-bold text-xs text-[var(--shell-text)] truncate">{{ visit.nombre_cliente }}</p>
@@ -1217,6 +1518,14 @@ const handleQuickComplete = (visit: Visit) => {
           </button>
         </div>
 
+        <div v-if="canCompleteDay || isCompletingDay" class="border-b border-[var(--shell-border)] px-4 pb-3">
+            <button v-if="canCompleteDay || isCompletingDay" type="button"
+              class="mt-3 inline-flex items-center gap-2 rounded-lg bg-[#b8000b] px-3 py-2 text-xs font-bold text-white hover:bg-[#9d0009] disabled:opacity-60"
+              :disabled="isPreviewingDay || isCompletingDay || planningStore.loading" @click="handleCompleteDay">
+              <i class="fas fa-check-double" aria-hidden="true"></i>
+              {{ isCompletingDay ? 'Actualizando visitas…' : 'Marcar visitas del día como realizadas' }}
+            </button>
+        </div>
         <div class="flex-grow overflow-y-auto p-4 space-y-3 pb-8">
           <div v-if="!filteredSelectedDateEvents.length" class="text-center py-8 text-[var(--shell-muted)]">
             No hay visitas programadas.
@@ -1235,7 +1544,7 @@ const handleQuickComplete = (visit: Visit) => {
           <div
             v-for="event in filteredSelectedDateEvents"
             :key="event.id"
-            @click="openEditModal(event)"
+            @click="showAgendaVisit(event)"
             class="bg-[var(--shell-input)] p-3 rounded-lg border-l-4 shadow-sm active:scale-95 transition-transform"
             :style="{
               borderColor:
@@ -1246,6 +1555,7 @@ const handleQuickComplete = (visit: Visit) => {
               <div>
                 <h4 class="font-bold text-[var(--shell-text)] text-sm">{{ event.title }}</h4>
                 <p class="text-xs text-[var(--shell-muted)] mt-1">{{ event.extendedProps?.tipo_visita }}</p>
+                <span v-if="event.source === 'internal' && event.extendedProps?.createdBy === 'SYSTEM' && event.extendedProps?.estado_visita === 'Programada' && !event.extendedProps?.fumigadores_asignados?.length" class="mt-1 inline-block rounded bg-[var(--planning-tint)] px-2 py-0.5 text-xs text-[var(--planning-accent)]">Automática · Sin técnico</span>
               </div>
               <span
                 v-if="event.source === 'internal'"
@@ -1286,6 +1596,50 @@ const handleQuickComplete = (visit: Visit) => {
       </div>
     </div>
 
+    <div v-if="focusedVisit && isMobile" v-show="!showEditModal" class="fixed inset-0 z-[45] flex items-end justify-center bg-black/40 p-2 lg:hidden"
+      role="dialog" aria-modal="true" aria-label="Detalle de la visita"
+      @click.self="focusedVisitId = null" @keydown.esc.stop="focusedVisitId = null">
+      <div class="max-h-[85dvh] w-full max-w-lg overflow-y-auto rounded-xl">
+        <PlanningVisitDetails :key="focusedVisit.id" :visit="focusedVisit" :range="focusedRange"
+          :can-edit="authStore.canAccess('planeacion', 'edit')"
+          @close="focusedVisitId = null" @edit="editFocusedVisit" @saved="loadData" />
+      </div>
+    </div>
+
+    <dialog ref="conflictDialog" class="planning-panel conflict-dialog" aria-labelledby="conflict-title">
+      <div class="flex max-h-[85dvh] flex-col">
+        <header class="flex items-start justify-between gap-3 border-b border-[var(--shell-border)] p-4 sm:p-5">
+          <div>
+            <h2 id="conflict-title" class="text-lg font-extrabold">Visitas con solapamientos</h2>
+            <p class="mt-1 text-sm text-[var(--shell-muted)]">
+              {{ visibleConflictPairs.length }} {{ visibleConflictPairs.length === 1 ? 'cruce detectado' : 'cruces detectados' }} para las visitas de la vista actual.
+            </p>
+          </div>
+          <button type="button" aria-label="Cerrar solapamientos" class="rounded-md border border-[var(--shell-border)] px-3 py-1.5"
+            @click="conflictDialog?.close()">×</button>
+        </header>
+        <div class="min-h-0 space-y-3 overflow-y-auto p-4 sm:p-5">
+          <p v-if="!visibleConflictPairs.length" class="text-sm text-[var(--shell-muted)]">No hay cruces en esta vista.</p>
+          <article v-for="pair in visibleConflictPairs" :key="pair.visits[0].id + '/' + pair.visits[1].id"
+            class="rounded-xl border border-[var(--shell-border)] p-3">
+            <p class="conflict-label mb-2 break-words text-sm font-bold">
+              <i class="fas fa-user-clock mr-1" aria-hidden="true"></i>{{ pair.technicians.join(', ') }}
+            </p>
+            <div class="grid gap-2 sm:grid-cols-2">
+              <button v-for="visit in pair.visits" :key="visit.id" type="button"
+                class="min-w-0 rounded-lg border border-[var(--shell-border)] bg-[var(--shell-input)] p-3 text-left hover:border-[var(--planning-accent)]"
+                @click="openConflictVisit(visit)">
+                <span class="block break-words text-sm font-bold">{{ visit.title }}</span>
+                <span class="mt-1 block text-xs text-[var(--shell-muted)]">{{ conflictDateFormatter.format(visit.start) + ' – ' + conflictDateFormatter.format(visit.end) }}</span>
+                <span class="mt-1 block break-words text-xs text-[var(--shell-muted)]">{{ eventLocation(visit.extendedProps) }} · {{ visit.extendedProps.tipo_visita }}</span>
+                <span class="mt-2 block text-xs font-bold underline">Ver detalle</span>
+              </button>
+            </div>
+          </article>
+        </div>
+      </div>
+    </dialog>
+
     <dialog ref="externalDialog" class="planning-panel external-dialog" aria-labelledby="external-title">
       <header class="external-heading flex items-start justify-between gap-3 p-4">
         <div><p class="text-xs text-[var(--shell-muted)]">Google Calendar</p><h2 id="external-title" class="text-lg font-bold">{{ externalEvent?.title }}</h2></div>
@@ -1305,6 +1659,8 @@ const handleQuickComplete = (visit: Visit) => {
       :show="(showCreateModal || showEditModal) && planningStore.clientsReady"
       :visit="editingVisit"
       :selected-date="selectedDate"
+      :initial-slot="initialSlot"
+      :original-visit="originalVisit"
       :saving="isSavingVisit"
       @close="((showCreateModal = false), (showEditModal = false))"
       @save="handleSaveVisit"
@@ -1345,7 +1701,8 @@ const handleQuickComplete = (visit: Visit) => {
 
 <style scoped>
 .external-dialog { width: min(32rem, calc(100vw - 2rem)); margin: auto; padding: 0; color: var(--shell-text); overflow: hidden; }
-.external-dialog::backdrop { background: #0009; }
+.conflict-dialog { width: min(48rem, calc(100vw - 2rem)); margin: auto; padding: 0; color: var(--shell-text); overflow: hidden; }
+.external-dialog::backdrop, .conflict-dialog::backdrop { background: #0009; }
 .external-heading { border-bottom: 1px solid var(--shell-border); background: linear-gradient(115deg, var(--planning-tint), var(--shell-surface) 72%); }
 
 .planning-page { color: var(--shell-text); --planning-accent: #b8000b; --planning-tint: #fff0f1; --planning-warning: #794300; }
@@ -1355,24 +1712,31 @@ const handleQuickComplete = (visit: Visit) => {
 .planning-primary { display: inline-flex; min-height: 2.5rem; align-items: center; justify-content: center; padding: 0.45rem 0.8rem; border-radius: 0.55rem; background: #c7000c; color: #fff; font-size: 0.85rem; font-weight: 700; }
 .planning-primary:hover { background: #a9000a; }
 .calendar-panel { min-height: 32rem; }
-.month-event { color: #111; }
-[data-theme='dark'] .month-event { color: #fff; }
-.conflict-panel { margin: 0.75rem; overflow: hidden; border: 1px solid color-mix(in srgb, var(--planning-warning) 35%, var(--shell-border)); border-radius: 0.85rem; color: var(--shell-text); background: color-mix(in srgb, var(--planning-warning) 5%, var(--shell-surface)); }
-.conflict-summary { display: flex; width: 100%; align-items: center; gap: 0.75rem; padding: 0.85rem 1rem; }
-.conflict-summary:hover { background: color-mix(in srgb, var(--planning-warning) 7%, transparent); }
-.conflict-icon { display: grid; width: 2.25rem; height: 2.25rem; flex: 0 0 auto; place-items: center; border-radius: 0.7rem; color: var(--planning-warning); background: color-mix(in srgb, var(--planning-warning) 13%, transparent); }
-.conflict-subtitle { display: block; margin-top: 0.15rem; color: var(--shell-muted); font-size: 0.75rem; }
-.conflict-list { display: grid; gap: 0.6rem; border-top: 1px solid var(--shell-border); padding: 0.75rem; }
-.conflict-card { border: 1px solid var(--shell-border); border-radius: 0.7rem; background: var(--shell-surface); padding: 0.75rem; }
-.conflict-card-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.35rem; }
-.conflict-date { font-size: 0.8rem; font-weight: 700; text-transform: capitalize; }
-.conflict-duration { border-radius: 999px; background: color-mix(in srgb, var(--planning-warning) 12%, transparent); padding: 0.2rem 0.55rem; color: var(--planning-warning); font-size: 0.72rem; font-weight: 700; }
-.conflict-technician { margin-top: 0.45rem; color: var(--shell-muted); font-size: 0.75rem; }
-.conflict-visits { display: grid; gap: 0.35rem; margin-top: 0.55rem; }
-.conflict-visit { display: flex; width: 100%; justify-content: space-between; gap: 0.75rem; border-radius: 0.45rem; background: var(--shell-input); padding: 0.5rem 0.65rem; text-align: left; font-size: 0.78rem; }
-.conflict-visit:hover { outline: 1px solid var(--planning-warning); }
-.conflict-visit span:first-child { font-weight: 600; }
-.conflict-visit span:last-child { flex: 0 0 auto; color: var(--shell-muted); }
+.planning-layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; align-items: start; }
+@media (min-width: 1024px) {
+  .planning-layout { grid-template-columns: minmax(0, 1fr) clamp(16rem, 22%, 21rem); }
+}
+.planning-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr)); align-items: center; gap: .5rem; }
+.planning-filters > *, .planning-filters select { width: 100%; min-width: 0; }
+.planning-filters input { grid-column: 1 / -1; }
+@media (min-width: 768px) { .planning-filters input { grid-column: span 2; } }
+.month-grid { --month-rule: var(--shell-border); }
+.month-cell { position: relative; min-height: 4.25rem; padding: .35rem; border-inline-end: 1px solid var(--month-rule); border-block-end: 1px solid var(--month-rule); }
+.month-cell:nth-child(7n) { border-inline-end: 0; }
+.month-cell:nth-last-child(-n + 7) { border-block-end: 0; }
+.month-cell:hover { background: var(--shell-input); }
+.month-visits { display: none; }
+@media (min-width: 768px) {
+  .month-cell { min-height: 8rem; padding: .45rem; }
+  .month-visits { display: grid; gap: .3rem; }
+}
+.calendar-visit { display: block; min-width: 0; text-align: left; padding: .3rem .42rem; border-radius: .35rem; border-inline-start: 3px solid var(--visit-color); color: var(--shell-text); background: color-mix(in srgb, var(--visit-color) 14%, var(--shell-surface)); }
+.calendar-visit:hover { background: color-mix(in srgb, var(--visit-color) 24%, var(--shell-surface)); }
+.calendar-visit-title { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; font-weight: 650; font-size: .8125rem; line-height: 1.22; }
+.calendar-visit-time { display: block; font-size: .6875rem; line-height: 1.25; color: var(--shell-muted); font-variant-numeric: tabular-nums; }
+.month-more { justify-self: start; padding: .12rem .3rem; text-align: left; color: var(--planning-accent); font-size: .75rem; font-weight: 700; }
+.month-more:hover { text-decoration: underline; }
+.conflict-bar { color: var(--planning-warning); border-bottom: 1px solid var(--shell-border); background: var(--shell-input); }
 .conflict-label { color: var(--planning-warning); }
 .day-event:hover { background: var(--shell-input); }
 .planning-status-blue { color: #205084; }

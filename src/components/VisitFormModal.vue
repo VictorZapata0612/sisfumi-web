@@ -22,6 +22,8 @@ const props = defineProps<{
   show: boolean
   visit: Visit | null
   selectedDate: Date | null
+  originalVisit?: Visit | null
+  initialSlot?: { date: string; time: string; technician: string | null } | null
   saving?: boolean
 }>()
 
@@ -76,6 +78,18 @@ const visitStart = computed(() => colombiaTimestamp(
   (localVisit.value.fecha_visita_date || '') + 'T' + (localVisit.value.fecha_visita_time || ''),
 ))
 const durationMinutes = computed(() => (colombiaTimestamp(visitEnd.value) - visitStart.value) / 60000)
+const scheduleChanged = computed(() => {
+  const original = props.originalVisit
+  if (!original || !Number.isFinite(visitStart.value) || !(durationMinutes.value > 0)) return false
+  const names = (localVisit.value.fumigadores_asignados || []) as string[]
+  return +new Date(original.fecha_visita) !== visitStart.value ||
+    (original.duracion_minutos || 60) !== durationMinutes.value ||
+    original.ubicacion !== localVisit.value.ubicacion ||
+    JSON.stringify([...(original.fumigadores_asignados || [])].sort()) !== JSON.stringify([...names].sort())
+})
+const moveTime = new Intl.DateTimeFormat('es-CO', {
+  dateStyle: 'short', timeStyle: 'short', timeZone: 'America/Bogota',
+})
 const durationLabel = computed(() => {
   const minutes = durationMinutes.value
   if (!Number.isFinite(minutes) || minutes <= 0) return ''
@@ -127,19 +141,19 @@ function deleteSelectedNoteTemplate() {
   if (!template || !canSaveNoteTemplate.value || savingTemplate.value) return
   showDialog({
     appearance: 'planning',
-    title: 'Eliminar plantilla',
-    message: 'La plantilla dejará de estar disponible para futuras visitas. Las notas ya copiadas se conservarán.',
+    title: 'Archivar plantilla',
+    message: 'La plantilla se conservará en el archivo. Las notas copiadas a las visitas seguirán disponibles.',
     isConfirmation: true,
-    confirmationText: 'Eliminar plantilla',
+    confirmationText: 'Archivar plantilla',
     async onConfirm() {
       savingTemplate.value = true
       try {
         await planningStore.deleteVisitTemplate(template.id)
         managedTemplateId.value = ''
         if (editingNoteTemplate.value?.id === template.id) namingTemplate.value = false
-        showToast({ title: 'Plantilla eliminada', message: template.templateName, type: 'success' })
+        showToast({ title: 'Plantilla archivada', message: template.templateName, type: 'success' })
       } catch (error) {
-        showToast({ title: 'Error al eliminar la plantilla', message: error instanceof Error ? error.message : 'Inténtalo de nuevo.', type: 'error' })
+        showToast({ title: 'Error al archivar la plantilla', message: error instanceof Error ? error.message : 'Inténtalo de nuevo.', type: 'error' })
       } finally {
         savingTemplate.value = false
       }
@@ -353,6 +367,7 @@ watch(
 
         localVisit.value = {
           ...actualVisitData,
+          internalNotes: [...(actualVisitData.internalNotes || [])],
           fecha_visita_date: colombiaDateTime?.date || '',
           fecha_visita_time: !isNaN(dateObj.getTime())
             ? colombiaDateTime?.time || '08:00'
@@ -366,12 +381,12 @@ watch(
         clientSearchTerm.value = ''
         selectedBranchAddresses.value = []
         localVisit.value = {
-          fecha_visita_date: props.selectedDate
+          fecha_visita_date: props.initialSlot?.date || (props.selectedDate
             ? formatDateInput(props.selectedDate)
-            : formatDateInput(new Date()),
-          fecha_visita_time: settingsStore.workspacePreferences.operations.opensAt,
+            : formatDateInput(new Date())),
+          fecha_visita_time: props.initialSlot?.time || settingsStore.workspacePreferences.operations.opensAt,
           estado_visita: 'Programada',
-          fumigadores_asignados: [],
+          fumigadores_asignados: props.initialSlot?.technician ? [props.initialSlot.technician] : [],
           isUrgent: false
         }
       }
@@ -462,22 +477,25 @@ const handleSubmit = async () => {
   isSubmitting.value = true
 
   const client = planningStore.clients.find((c: Client) => c.id === localVisit.value.id_cliente)
-  let visitZone = client?.zona || 'Sin Zona'
-  let sucursalNombre = '' // <-- NUEVO
-
-  if (client && client.sucursales) {
-    const sucursalMatch = client.sucursales.find((s: any) => s.direccion === localVisit.value.ubicacion)
-    if (sucursalMatch) {
-      if (sucursalMatch.zona) visitZone = sucursalMatch.zona
-      sucursalNombre = sucursalMatch.nombre // <-- AQUí CAPTURAMOS EL NOMBRE (Ej: "Qbano")
-    }
-  }
-
-  localVisit.value.zona = visitZone
+  const savedVisit = props.visit?.extendedProps || props.visit
+  const sameLocation = savedVisit?.id &&
+    savedVisit.id_cliente === localVisit.value.id_cliente &&
+    savedVisit.ubicacion === localVisit.value.ubicacion
+  const branch = sameLocation && savedVisit.sucursal ? undefined : client?.sucursales?.find(
+    item => item.direccion === localVisit.value.ubicacion,
+  )
+  const visitZone = (sameLocation ? savedVisit.zona : undefined) || branch?.zona || client?.zona || 'Sin Zona'
+  const branchName = sameLocation && typeof savedVisit.sucursal === 'string' && savedVisit.sucursal
+    ? savedVisit.sucursal
+    : (branch?.nombre || '')
 
   const visitToSave: typeof localVisit.value & { duracion_minutos?: number; sucursal: string; visitGroupId?: string } = {
     ...localVisit.value,
-    sucursal: sucursalNombre // <-- LO INCLUIDOS EN EL OBJETO QUE VIAJA A FIREBASE
+    zona: visitZone,
+    sucursal: branchName,
+  }
+  if (savedVisit && (visitToSave.notas_visita ?? '') === (savedVisit.notas_visita ?? '')) {
+    delete visitToSave.notas_visita
   }
   visitToSave.duracion_minutos = durationMinutes.value
   const locationsToSave = !visitToSave.id && selectedBranchAddresses.value.length > 1
@@ -602,7 +620,7 @@ const sortedTechnicians = computed(() => {
 const addChatNote = () => {
   if (!newChatNote.value.trim()) return
   const note = {
-    id: Date.now().toString(),
+    id: crypto.randomUUID(),
     text: newChatNote.value,
     author: authStore.user?.displayName || authStore.user?.email || 'Usuario',
     timestamp: new Date().toISOString()
@@ -611,18 +629,17 @@ const addChatNote = () => {
   localVisit.value.internalNotes.push(note)
   newChatNote.value = ''
 }
-
 const agendaHours = computed(() => {
-  const opening = Number(settingsStore.workspacePreferences.operations.opensAt.slice(0, 2))
-  const closing = Math.ceil(Number(settingsStore.workspacePreferences.operations.closesAt.slice(0, 2)) +
-    Number(settingsStore.workspacePreferences.operations.closesAt.slice(3)) / 60)
-  const selectedHour = Number(localVisit.value.fecha_visita_time?.slice(0, 2) || opening)
-  const first = Math.min(opening, selectedHour)
-  const last = Math.min(24, Math.max(closing, selectedHour + 1))
+  const settings = settingsStore.workspacePreferences.operations
+  const opens = Number(settings.opensAt.slice(0, 2))
+  const closes = Number(settings.closesAt.slice(0, 2)) + Number(settings.closesAt.slice(3)) / 60
+  const selected = Number(localVisit.value.fecha_visita_time?.slice(0, 2) || opens)
+  const first = Math.min(opens, selected)
+  const last = Math.min(24, Math.max(Math.ceil(closes), selected + 1))
   return Array.from({ length: last - first }, (_, index) => String(first + index).padStart(2, '0') + ':00')
 })
 
-const loadedAgenda = computed(() => {
+const agendaByTechnician = computed(() => {
   const dayStart = colombiaTimestamp((localVisit.value.fecha_visita_date || '') + 'T00:00')
   const dayEnd = dayStart + 86_400_000
   const byTechnician = new Map<string, { start: number; end: number }[]>()
@@ -640,17 +657,17 @@ const loadedAgenda = computed(() => {
   return byTechnician
 })
 
-function agendaSlot(hour: string, technician: string) {
+function slotStatus(hour: string, technician: string) {
   const start = colombiaTimestamp((localVisit.value.fecha_visita_date || '') + 'T' + hour)
   const end = start + 3_600_000
-  const occupied = loadedAgenda.value.get(technician)?.some(slot => slot.start < end && slot.end > start)
+  const busy = agendaByTechnician.value.get(technician)?.some(slot => slot.start < end && slot.end > start)
   const selected = localVisit.value.fumigadores_asignados?.includes(technician) &&
     visitStart.value < end && colombiaTimestamp(visitEnd.value) > start
-  if (selected) return occupied ? 'Posible cruce' : 'Nueva visita'
-  return occupied ? 'Ocupado' : '—'
+  if (selected) return busy ? 'Posible cruce' : 'Esta visita'
+  return busy ? 'Ocupado' : '—'
 }
 
-function chooseAgendaSlot(hour: string, technician: string) {
+function chooseSlot(hour: string, technician: string) {
   localVisit.value.fecha_visita_time = hour
   shiftVisitEnd()
   const assigned = localVisit.value.fumigadores_asignados || []
@@ -779,39 +796,42 @@ function chooseAgendaSlot(hour: string, technician: string) {
           </div>
 
           <div class="grid items-start gap-4 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
-          <section class="min-w-0 rounded-xl border border-[var(--shell-border)] bg-[var(--shell-input)] p-4">
-            <h3 class="text-lg font-bold">Agenda del equipo</h3>
-            <label class="mt-3 block text-sm font-semibold">
-              Fecha de inicio
-              <input type="date" v-model="localVisit.fecha_visita_date" @change="shiftVisitEnd" class="input-field-dark mt-1 block w-full" required />
-            </label>
-            <p class="my-3 text-xs text-[var(--shell-muted)]">Consulta las visitas cargadas y elige una hora. Los cruces se comprueban al confirmar.</p>
-            <div v-if="sortedTechnicians.length" class="max-h-96 overflow-auto rounded-lg border border-[var(--shell-border)]">
-              <table class="w-full border-collapse text-center text-xs">
-                <thead class="sticky top-0 bg-[var(--shell-surface)]">
-                  <tr><th scope="col" class="p-2">Hora</th><th v-for="tech in sortedTechnicians" :key="tech.id" scope="col" class="min-w-28 border-l border-[var(--shell-border)] p-2">{{ tech.nombreCompleto }}</th></tr>
-                </thead>
-                <tbody>
-                  <tr v-for="hour in agendaHours" :key="hour" class="border-t border-[var(--shell-border)]">
-                    <th scope="row" class="p-2 tabular-nums">{{ hour }}</th>
-                    <td v-for="tech in sortedTechnicians" :key="tech.id" class="border-l border-[var(--shell-border)] p-1">
-                      <button type="button" class="w-full rounded p-2 hover:ring-1 hover:ring-red-500" :class="agendaSlot(hour, tech.nombreCompleto) === '—' ? 'text-[var(--shell-muted)]' : agendaSlot(hour, tech.nombreCompleto) === 'Ocupado' ? 'bg-[var(--shell-surface)] font-semibold' : 'bg-red-500/20 font-bold'"
-                        :aria-label="`Elegir ${hour} para ${tech.nombreCompleto}. ${agendaSlot(hour, tech.nombreCompleto) === '—' ? 'Sin visitas cargadas' : agendaSlot(hour, tech.nombreCompleto)}`"
-                        :disabled="!localVisit.fecha_visita_date" @click="chooseAgendaSlot(hour, tech.nombreCompleto)">
-                        {{ agendaSlot(hour, tech.nombreCompleto) }}
-                      </button>
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-            <p v-else class="text-sm text-[var(--shell-muted)]">No hay técnicos en la selección actual.</p>
-          </section>
-          <section class="min-w-0 space-y-4 rounded-xl border border-[var(--shell-border)] p-4">
-          <h3 class="text-lg font-bold">Detalles de la visita</h3>
-
+            <section class="min-w-0 rounded-xl border border-[var(--shell-border)] bg-[var(--shell-input)] p-4">
+              <h3 class="text-lg font-bold">Agenda del equipo</h3>
+              <label class="mt-3 block text-sm font-semibold">Fecha de inicio
+                <input type="date" aria-label="Fecha de inicio" v-model="localVisit.fecha_visita_date" @change="shiftVisitEnd" class="input-field-dark w-full" required />
+              </label>
+              <p class="my-3 text-xs text-[var(--shell-muted)]">Consulta las visitas cargadas. Los cruces se verifican al guardar.</p>
+              <div v-if="sortedTechnicians.length" class="max-h-96 overflow-auto rounded-lg border border-[var(--shell-border)]">
+                <table class="w-full border-collapse text-center text-xs">
+                  <thead class="sticky top-0 bg-[var(--shell-surface)]">
+                    <tr>
+                      <th scope="col" class="p-2">Hora</th>
+                      <th v-for="tech in sortedTechnicians" :key="tech.id" scope="col" class="min-w-28 border-l border-[var(--shell-border)] p-2">{{ tech.nombreCompleto }}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="hour in agendaHours" :key="hour" class="border-t border-[var(--shell-border)]">
+                      <th scope="row" class="p-2 tabular-nums">{{ hour }}</th>
+                      <td v-for="tech in sortedTechnicians" :key="tech.id" class="border-l border-[var(--shell-border)] p-1">
+                        <button type="button" class="w-full rounded p-2 hover:ring-1 hover:ring-red-500"
+                          :class="{ 'bg-red-500/15 font-bold': ['Esta visita', 'Posible cruce'].includes(slotStatus(hour, tech.nombreCompleto)) }"
+                          :aria-label="tech.nombreCompleto + ', ' + hour + ', ' + slotStatus(hour, tech.nombreCompleto)"
+                          :disabled="!localVisit.fecha_visita_date" @click="chooseSlot(hour, tech.nombreCompleto)">
+                          {{ slotStatus(hour, tech.nombreCompleto) }}
+                        </button>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <p v-else class="text-sm text-[var(--shell-muted)]">No hay técnicos disponibles en la selección actual.</p>
+            </section>
+            <section class="min-w-0 space-y-4 rounded-xl border border-[var(--shell-border)] p-4">
+              <h3 class="text-lg font-bold">Detalles de la visita</h3>
           <!-- Sección: Fecha, Hora y Estado -->
           <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+
             <div>
               <label class="text-xs font-bold text-[var(--shell-muted)] uppercase tracking-wider mb-2 block">Hora de inicio</label>
               <input type="time" aria-label="Hora de inicio" v-model="localVisit.fecha_visita_time" class="input-field-dark w-full" required @change="shiftVisitEnd" />
@@ -871,6 +891,10 @@ function chooseAgendaSlot(hour: string, technician: string) {
                   <option v-for="item in availableTemplates" :key="item.id" :value="item.id">{{ item.templateName }}</option>
                 </select>
               </label>
+              <div v-if="selectedTemplate?.notas_visita?.trim()" class="mt-2 rounded-lg border border-[var(--shell-border)] p-3">
+                <p class="text-xs font-bold">Vista previa de la nota</p>
+                <p class="mt-1 max-h-32 overflow-auto whitespace-pre-wrap break-words text-sm">{{ selectedTemplate.notas_visita }}</p>
+              </div>
               <div class="mt-2 flex flex-wrap gap-2">
                 <button v-if="selectedTemplate?.notas_visita?.trim()" type="button" class="visit-form-button"
                   :disabled="savingTemplate" @click="insertNoteTemplate">Insertar nota</button>
@@ -883,7 +907,7 @@ function chooseAgendaSlot(hour: string, technician: string) {
                   <button v-if="selectedTemplate" type="button" class="visit-form-button" :disabled="savingTemplate"
                     @click="editSelectedNoteTemplate">Editar</button>
                   <button v-if="selectedTemplate" type="button" class="visit-form-button visit-active" :disabled="savingTemplate"
-                    @click="deleteSelectedNoteTemplate">Eliminar</button>
+                    @click="deleteSelectedNoteTemplate">Archivar</button>
                 </template>
               </div>
             <div v-if="namingTemplate" class="mt-3 grid gap-2 rounded-lg border border-[var(--shell-border)] bg-[var(--shell-surface)] p-3">
@@ -935,7 +959,6 @@ function chooseAgendaSlot(hour: string, technician: string) {
               </p>
             </div>
           </div>
-
           <details class="rounded-lg border border-[var(--shell-border)] p-3">
             <summary class="cursor-pointer font-semibold">Invitados y Google Calendar</summary>
             <div class="mt-3 space-y-3">
@@ -1002,7 +1025,7 @@ function chooseAgendaSlot(hour: string, technician: string) {
           </div>
 
           </details>
-          </section>
+            </section>
           </div>
         </div>
 
@@ -1021,13 +1044,13 @@ function chooseAgendaSlot(hour: string, technician: string) {
               <div class="bg-[var(--shell-input)] border border-[var(--shell-border)] p-4 rounded-xl">
                 <div class="flex justify-between items-start mb-2">
                   <span class="text-xs font-bold text-[#d60000] uppercase tracking-wider">{{ log.action }}</span>
-                  <span class="text-[10px] text-[var(--shell-muted)] font-mono">{{ new Date(log.timestamp.toDate()).toLocaleString()
+                  <span class="text-[10px] text-[var(--shell-muted)] font-mono">{{ new Date(log.timestamp).toLocaleString('es-CO', { timeZone: 'America/Bogota' })
                     }}</span>
                 </div>
                 <p class="text-sm text-[var(--shell-muted)] leading-relaxed">{{ log.details }}</p>
                 <div class="mt-2 flex items-center gap-2 text-xs text-[var(--shell-muted)]">
                   <i class="fas fa-user-circle"></i>
-                  <span>{{ log.userEmail }}</span>
+                  <span>{{ log.userName || log.userEmail }}</span>
                 </div>
               </div>
             </div>
@@ -1062,6 +1085,13 @@ function chooseAgendaSlot(hour: string, technician: string) {
 
       </form>
 
+      <section v-if="scheduleChanged" class="shrink-0 border-t border-[var(--shell-border)] px-4 py-2 text-xs sm:px-5"
+        aria-label="Vista previa del movimiento">
+        <p class="font-bold">Destino del movimiento</p>
+        <p>{{ moveTime.format(visitStart) }} – {{ moveTime.format(colombiaTimestamp(visitEnd)) }}</p>
+        <p>{{ localVisit.ubicacion || 'Sede Principal' }} · {{ localVisit.fumigadores_asignados?.join(', ') || 'Sin técnico' }}</p>
+      </section>
+
       <!-- Footer Actions -->
       <div class="visit-footer flex shrink-0 flex-wrap justify-between gap-3 p-4 sm:px-5">
         <button v-if="isEditMode" @click.prevent="handleDelete" type="button"
@@ -1078,7 +1108,7 @@ function chooseAgendaSlot(hour: string, technician: string) {
             class="visit-form-button visit-primary">
             <i v-if="isSubmitting || saving" class="fas fa-spinner fa-spin mr-2"></i>
             <i v-else class="fas fa-save mr-2"></i>
-            {{ isSubmitting || saving ? (isEditMode ? 'Guardando...' : 'Creando visita...') : (isEditMode ? 'Guardar Cambios' : 'Confirmar Programación') }}
+            {{ isSubmitting || saving ? (isEditMode ? 'Guardando...' : 'Creando visita...') : (isEditMode ? (scheduleChanged ? 'Confirmar movimiento' : 'Guardar Cambios') : 'Confirmar Programación') }}
           </button>
         </div>
       </div>

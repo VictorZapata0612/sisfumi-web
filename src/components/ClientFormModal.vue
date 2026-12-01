@@ -102,6 +102,7 @@ const loadInitialData = async () => {
 
 const steps = ['Identidad', 'Ubicación y clasificación', 'Contactos', 'Sucursales']
 const step = ref(0)
+
 function advance() {
   if (step.value === 0 && (!form.value.nombreComercial.trim() || !normalizeNit(String(form.value.nit)))) {
     errorMessage.value = 'Completa el nombre comercial y el documento.'
@@ -112,7 +113,7 @@ function advance() {
     return
   }
   if (step.value === 2 && (emailPrincipalError.value || emailFinancieroError.value)) {
-    errorMessage.value = 'Revisa los correos de contacto antes de continuar.'
+    errorMessage.value = 'Revisa los correos de contacto.'
     return
   }
   errorMessage.value = null
@@ -352,14 +353,15 @@ const emailFinancieroError = computed(() => {
       </p>
 
       <!-- Content -->
-      <div class="grid min-h-0 flex-1 md:grid-cols-[14rem_minmax(0,1fr)]">
-      <ol class="flex gap-2 overflow-x-auto border-b border-[var(--shell-border)] bg-[var(--shell-input)] p-4 md:flex-col md:border-b-0 md:border-r" aria-label="Pasos del registro">
-        <li v-for="(label, index) in steps" :key="label" :aria-current="index === step ? 'step' : undefined">
-          <button type="button" class="flex items-center gap-2 rounded-lg p-2 text-left text-sm" :class="index === step ? 'font-bold' : 'text-[var(--shell-muted)]'" :disabled="loading || index >= step" @click="step = index; errorMessage = null">
-            <span class="grid size-7 shrink-0 place-items-center rounded-full" :class="index === step ? 'bg-[#E50914] text-white' : 'border border-[var(--shell-border)]'">{{ index + 1 }}</span>{{ label }}
-          </button>
-        </li>
-      </ol>
+      <div class="grid min-h-0 flex-1 md:grid-cols-[15rem_minmax(0,1fr)]">
+        <ol class="flex gap-2 overflow-x-auto border-b border-[var(--shell-border)] bg-[var(--shell-input)] p-4 md:flex-col md:border-b-0 md:border-r" aria-label="Pasos del registro">
+          <li v-for="(label, index) in steps" :key="label" :aria-current="index === step ? 'step' : undefined">
+            <button type="button" class="flex items-center gap-2 rounded-lg p-2 text-left text-sm" :class="index === step ? 'font-bold' : 'text-[var(--shell-muted)]'" :disabled="loading || index >= step" @click="step = index; errorMessage = null">
+              <span class="grid size-7 shrink-0 place-items-center rounded-full" :class="index === step ? 'bg-[#E50914] text-white' : 'border border-[var(--shell-border)]'">{{ index + 1 }}</span>
+              {{ label }}
+            </button>
+          </li>
+        </ol>
       <form v-if="(!loading || saving) && !loadFailed" id="client-editor" novalidate @submit.prevent="handleSave" class="form-body min-h-0 overflow-y-auto p-4 sm:p-5">
         <fieldset :disabled="loading">
         <h3 class="mb-5 text-2xl font-extrabold">{{ step === 0 ? 'Identidad del cliente' : steps[step] }}</h3>
@@ -601,7 +603,7 @@ const emailFinancieroError = computed(() => {
         </button>
         <div class="ml-auto flex flex-wrap justify-end gap-2">
           <button type="button" class="form-button" :disabled="loading" @click="emit('close')">Cancelar</button>
-          <button v-if="step > 0" type="button" class="form-button" :disabled="loading" @click="step--; errorMessage = null">Atrás</button>
+          <button v-if="step > 0 && !loadFailed" type="button" class="form-button" :disabled="loading" @click="step--; errorMessage = null">Atrás</button>
           <button v-if="loadFailed" type="button" class="form-button form-primary" @click="loadInitialData">Reintentar</button>
           <button v-else type="submit" form="client-editor" class="form-button form-primary" :disabled="loading">
             {{ step < steps.length - 1 ? 'Continuar a ' + steps[step + 1]?.toLowerCase() : isEditMode ? 'Guardar cambios' : 'Crear cliente' }}

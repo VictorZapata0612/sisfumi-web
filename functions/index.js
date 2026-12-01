@@ -25,6 +25,8 @@ const {
 
 const { onObjectDeleted } = require('firebase-functions/v2/storage')
 const { onSchedule } = require('firebase-functions/v2/scheduler')
+const { COLOMBIA_OFFSET, DAY, colombiaDay, normalizeRecurrence, parseDay } = require('./recurrence')
+const { reconcileRecurringSheet } = require('./recurring-visits')
 const { logger } = require('firebase-functions')
 const { setGlobalOptions } = require('firebase-functions/options')
 const { defineSecret } = require('firebase-functions/params')
@@ -1562,6 +1564,7 @@ async function createOrUpdateCalendarEvent(
       await visitRef.update({
         googleEventId: created.data.id,
         calendarSyncedAt: admin.firestore.FieldValue.serverTimestamp(),
+        calendarSyncedKey: visitCalendarKey(visitData),
         activeOrganizerUid: uid,
         calendarEventMissing: false,
         calendarEventMissingAt: admin.firestore.FieldValue.delete(),
@@ -1580,7 +1583,7 @@ async function createOrUpdateCalendarEvent(
       requestBody: { ...eventResource, id: targetEventId },
     })
 
-    const updates = { activeOrganizerUid: uid, calendarSyncedAt: admin.firestore.FieldValue.serverTimestamp() }
+    const updates = { activeOrganizerUid: uid, calendarSyncedAt: admin.firestore.FieldValue.serverTimestamp(), calendarSyncedKey: visitCalendarKey(visitData) }
     if (!visitData.googleEventId) updates.googleEventId = targetEventId
     if (visitData.calendarEventMissing) {
       updates.calendarEventMissing = false
@@ -1790,6 +1793,20 @@ exports.listCalendarIntegrations = onCall({ cors: true }, async (request) => {
   }
 })
 
+async function resolveVisitHistoryAuthor(uid, email) {
+  if (uid === 'SYSTEM') return { userName: 'Sistema', userEmail: '' }
+  try {
+    const auth = admin.auth()
+    const user = uid ? await auth.getUser(uid) : await auth.getUserByEmail(email)
+    return {
+      userName: user.displayName?.trim() || user.email || 'Usuario sin nombre',
+      userEmail: user.email || email || '',
+    }
+  } catch {
+    return { userName: email || 'Usuario no disponible', userEmail: email || '' }
+  }
+}
+
 /**
  * =================================================================================
  * FUNCIÓN PARA OBTENER EL HISTORIAL DE UNA VISITA
@@ -1804,7 +1821,7 @@ exports.getVisitHistory = protectedCall('planeacion', 'view', { cors: true }, as
 
   try {
     // Verificar que el usuario tiene acceso a la visita
-    const { ref: visitRef } = await getAuthorizedVisit(request, visitId)
+    const { ref: visitRef, data: visit } = await getAuthorizedVisit(request, visitId)
 
     const historySnapshot = await visitRef
       .collection('history')
@@ -1828,7 +1845,55 @@ exports.getVisitHistory = protectedCall('planeacion', 'view', { cors: true }, as
       }
     })
 
-    return { history }
+    if (!history.some(entry => entry.action === 'CREATE_VISIT') && visit.createdAt) {
+      history.push({
+        id: 'creation',
+        action: 'CREATE_VISIT',
+        details: visit.createdBy === 'SYSTEM' ? 'Visita generada automáticamente.' : 'Visita creada.',
+        timestamp: visit.createdAt.toDate?.().toISOString() || visit.createdAt,
+        actorUid: visit.createdBy || null,
+      })
+    }
+    history.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))
+
+    const authors = new Map()
+    const resolvedHistory = await Promise.all(history.map(async entry => {
+      const previous = entry.userEmail || entry.adminEmail || ''
+      const email = previous.includes('@') ? previous : ''
+      const uid = entry.actorUid || (/^[A-Za-z0-9]{28}$/.test(previous) ? previous : null)
+      if (entry.userName) return entry
+      if (!uid && !email) {
+        return { ...entry, userName: previous || 'Usuario no registrado' }
+      }
+      const key = uid || email
+      if (!authors.has(key)) authors.set(key, resolveVisitHistoryAuthor(uid, email))
+      return { ...entry, ...await authors.get(key) }
+    }))
+
+    if (request.data.includeNotes !== true) return { history: resolvedHistory }
+
+    const versions = await db.collection('visit_note_history').doc(visitId).collection('versions')
+      .orderBy('eventTime', 'desc').limit(40).get()
+    const access = assertVisitManager(request)
+    const visibleVersions = versions.docs.filter(doc => access.isGlobal || doc.get('zone') === access.zona)
+    const noteVersions = await Promise.all(visibleVersions.map(async doc => {
+      const data = doc.data()
+      const uid = data.lastEditedBy
+      if (uid && !authors.has(uid)) authors.set(uid, resolveVisitHistoryAuthor(uid, ''))
+      const author = uid ? await authors.get(uid) : null
+      return {
+        id: doc.id,
+        timestamp: data.eventTime,
+        operation: data.operation,
+        side: data.side,
+        userName: author?.userName || 'Usuario no registrado',
+        note: data.notas_visita || '',
+        internalNotes: Array.isArray(data.internalNotes) ? data.internalNotes.map(note => ({
+          text: note?.text || '', author: note?.author || '',
+        })) : [],
+      }
+    }))
+    return { history: resolvedHistory, noteVersions }
   } catch (error) {
     if (error instanceof HttpsError) throw error
     logger.error(`Error al obtener el historial para la visita ${visitId}:`, error)
@@ -1918,7 +1983,7 @@ exports.getVisitTemplates = protectedCall('planeacion', 'view', { cors: true }, 
   assertVisitManager(request)
   try {
     const snapshot = await db.collection('visit_templates').orderBy('templateName').get()
-    const templates = snapshot.docs.map((doc) => ({
+    const templates = snapshot.docs.filter(doc => !doc.get('archivedAt')).map((doc) => ({
       id: doc.id,
       ...doc.data(),
     }))
@@ -1941,14 +2006,27 @@ exports.saveVisitTemplate = protectedCall('planeacion', 'edit', { cors: true }, 
   }
 
   try {
-    const { id, ...data } = templateData
+    const { id, templateName, tipo_visita, notas_visita, notesOnly } = templateData
+    const data = { templateName }
+    if (typeof tipo_visita === 'string') data.tipo_visita = tipo_visita
+    if (typeof notas_visita === 'string') data.notas_visita = notas_visita
+    if (typeof notesOnly === 'boolean') data.notesOnly = notesOnly
     const collectionRef = db.collection('visit_templates')
 
     if (id) {
-      // Actualizar plantilla existente
-      await collectionRef.doc(id).update({
-        ...data,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      const ref = collectionRef.doc(id)
+      await db.runTransaction(async transaction => {
+        const current = await transaction.get(ref)
+        if (!current.exists || current.get('archivedAt')) {
+          throw new HttpsError('not-found', 'La plantilla no está disponible.')
+        }
+        const timestamp = admin.firestore.FieldValue.serverTimestamp()
+        transaction.create(ref.collection('versions').doc(), {
+          ...current.data(),
+          preservedAt: timestamp,
+          preservedBy: request.auth.uid,
+        })
+        transaction.update(ref, { ...data, updatedAt: timestamp, updatedBy: request.auth.uid })
       })
       await createAuditLog(
         'UPDATE_VISIT_TEMPLATE',
@@ -1971,12 +2049,13 @@ exports.saveVisitTemplate = protectedCall('planeacion', 'edit', { cors: true }, 
     }
   } catch (error) {
     logger.error('Error al guardar la plantilla de visita:', error)
+    if (error instanceof HttpsError) throw error
     throw new HttpsError('internal', 'No se pudo guardar la plantilla.')
   }
 })
 
 /**
- * Elimina una plantilla de visita.
+ * Archiva una plantilla de visita y conserva su contenido.
  */
 exports.deleteVisitTemplate = protectedCall('planeacion', 'delete', { cors: true }, async (request) => {
   assertRole(request, ['Administrador', 'Jefe'])
@@ -1988,20 +2067,24 @@ exports.deleteVisitTemplate = protectedCall('planeacion', 'delete', { cors: true
 
   try {
     const docRef = db.collection('visit_templates').doc(templateId)
-    const doc = await docRef.get()
-    if (!doc.exists) {
-      throw new HttpsError('not-found', 'La plantilla no fue encontrada.')
-    }
-    const templateName = doc.data().templateName
-
-    await docRef.delete()
-    await createAuditLog('DELETE_VISIT_TEMPLATE', `Plantilla eliminada: ${templateName}`, request)
+    await db.runTransaction(async transaction => {
+      const doc = await transaction.get(docRef)
+      if (!doc.exists) {
+        throw new HttpsError('not-found', 'La plantilla no fue encontrada.')
+      }
+      if (doc.get('archivedAt')) return
+      transaction.update(docRef, {
+        archivedAt: admin.firestore.FieldValue.serverTimestamp(),
+        archivedBy: request.auth.uid,
+      })
+    })
+    await createAuditLog('ARCHIVE_VISIT_TEMPLATE', `Plantilla archivada: ${templateId}`, request)
 
     return { success: true }
   } catch (error) {
     logger.error(`Error al eliminar la plantilla ${templateId}:`, error)
     if (error instanceof HttpsError) throw error
-    throw new HttpsError('internal', 'No se pudo eliminar la plantilla.')
+    throw new HttpsError('internal', 'No se pudo archivar la plantilla.')
   }
 })
 
@@ -2333,6 +2416,7 @@ exports.createVisit = protectedCall('planeacion', 'create', { cors: true }, asyn
       createdBy: request.auth.uid,
     }
 
+    delete dataToSave.calendarSyncedKey
     const docRef = await db.collection('visitas').add(dataToSave)
 
     // ✅ CORRECCIÓN: Guardar los correos invitados dentro del bloque try
@@ -2358,7 +2442,6 @@ exports.updateVisit = protectedCall('planeacion', 'edit', { cors: true }, async 
 
   // --- LOG INICIAL ---
   logger.info(`[updateVisit] Iniciando actualización. Visita ID: ${visitId}`)
-  logger.info(`[updateVisit] Datos crudos recibidos del frontend:`, visitData)
 
   try {
     const { ref, data: existingVisit } = await getAuthorizedVisit(request, visitId)
@@ -2389,6 +2472,8 @@ exports.updateVisit = protectedCall('planeacion', 'edit', { cors: true }, async 
     delete updatePayload.activeOrganizerUid
     delete updatePayload.calendarOwnerUid
     delete updatePayload.calendarEventMissing
+    delete updatePayload.calendarSyncedKey
+    delete updatePayload.calendarSyncedAt
     delete updatePayload.estado_facturacion
     delete updatePayload.billingData
     delete updatePayload.gestionPermiso
@@ -2396,6 +2481,9 @@ exports.updateVisit = protectedCall('planeacion', 'edit', { cors: true }, async 
     delete updatePayload.completedBy
     delete updatePayload.createdAt
     delete updatePayload.createdBy
+    for (const key of ['recurrenceKey', 'recurrenceVersion', 'recurrenceBranchId', 'periodoServicio', 'secuenciaPeriodo', 'cancellationReason']) {
+      delete updatePayload[key]
+    }
     delete updatePayload.id
 
     if (visitData.fecha_visita) {
@@ -2408,9 +2496,26 @@ exports.updateVisit = protectedCall('planeacion', 'edit', { cors: true }, async 
     updatePayload.updatedBy = request.auth.uid
 
     // --- LOG ANTES DE GUARDAR ---
-    logger.info(`[updateVisit] Payload final limpio para Firestore:`, updatePayload)
 
-    await ref.update(updatePayload)
+    await db.runTransaction(async transaction => {
+      const current = await transaction.get(ref)
+      if (!current.exists) throw new HttpsError('not-found', 'La visita no existe.')
+      const data = current.data()
+      assertVisitZoneAccess(request, data)
+      if (Array.isArray(updatePayload.internalNotes)) {
+        const previous = Array.isArray(data.internalNotes) ? data.internalNotes : []
+        const ids = new Set(previous.map(note => note?.id))
+        const added = updatePayload.internalNotes.filter(note => {
+          if (!note?.id || ids.has(note.id)) return false
+          ids.add(note.id)
+          return true
+        })
+        transaction.update(ref, { ...updatePayload, internalNotes: [...previous, ...added] })
+      } else {
+        delete updatePayload.internalNotes
+        transaction.update(ref, updatePayload)
+      }
+    })
 
     // --- LOG ÉXITO ---
     logger.info(`[updateVisit] ÉXITO: Visita ${visitId} actualizada en Firestore.`)
@@ -2874,6 +2979,64 @@ exports.quickCompleteVisit = protectedCall('planeacion', 'edit', { cors: true },
     if (e instanceof HttpsError) throw e
     throw new HttpsError('internal', e.message)
   }
+})
+
+exports.completeVisitsByDay = protectedCall('planeacion', 'edit', { cors: true }, async (request) => {
+  const access = assertVisitManager(request)
+  const { preview, visitIds } = request.data || {}
+  const { date, zone } = preview || request.data || {}
+  const day = parseDay(date)
+  if (!day || (typeof zone !== 'string' || !zone.trim() || zone.length > 100)) {
+    throw new HttpsError('invalid-argument', 'Indica una fecha y una zona válidas.')
+  }
+  const targetZone = access.isGlobal ? (zone === 'Todos' ? null : zone) : access.zona
+  const start = new Date(+day + COLOMBIA_OFFSET)
+  const end = new Date(+start + DAY)
+  let query = db.collection('visitas').where('fecha_visita', '>=', start).where('fecha_visita', '<', end)
+  if (targetZone) query = query.where('zona', '==', targetZone)
+  const snapshot = await query.get()
+  const scheduled = snapshot.docs.filter(doc => doc.get('estado_visita') === 'Programada' && doc.get('zona'))
+  if (preview) {
+    return {
+      visitIds: scheduled.map(doc => doc.id),
+      unassignedCount: scheduled.filter(doc => {
+        const technicians = doc.get('fumigadores_asignados')
+        return !Array.isArray(technicians) || !technicians.some(name => typeof name === 'string' && name.trim())
+      }).length,
+    }
+  }
+  if (visitIds !== undefined && (!Array.isArray(visitIds) || visitIds.some(id => typeof id !== 'string'))) {
+    throw new HttpsError('invalid-argument', 'La lista de visitas no es válida.')
+  }
+  const reviewed = visitIds === undefined ? null : new Set(visitIds)
+  const refs = scheduled.filter(doc => !reviewed || reviewed.has(doc.id)).map(doc => doc.ref)
+  const completedIds = []
+  const limit = 400
+  for (let i = 0; i < refs.length; i += limit) {
+    const group = refs.slice(i, i + limit)
+    const updated = await db.runTransaction(async transaction => {
+      const latest = await transaction.getAll(...group)
+      const completedAt = admin.firestore.FieldValue.serverTimestamp()
+      const ids = []
+      for (const visit of latest) {
+        const data = visit.data()
+        const scheduledAt = data?.fecha_visita?.toMillis?.()
+        if (data?.estado_visita !== 'Programada' || !data.zona ||
+          (targetZone && data.zona !== targetZone) ||
+          !Number.isFinite(scheduledAt) || scheduledAt < +start || scheduledAt >= +end) continue
+        transaction.update(visit.ref, {
+          estado_visita: 'Realizada',
+          estado_facturacion: data.estado_facturacion || 'Pendiente',
+          completedAt,
+          completedBy: request.auth.uid,
+        })
+        ids.push(visit.id)
+      }
+      return ids
+    })
+    completedIds.push(...updated)
+  }
+  return { completedIds }
 })
 
 /**
@@ -3998,50 +4161,35 @@ exports.getCoordinatorForZone = onCall({ cors: true }, async (request) => {
 })
 
 exports.batchAssignVisits = protectedCall('planeacion', 'edit', { cors: true }, async (request) => {
-  assertRole(request, CLIENT_MANAGER_ROLES)
-  const { visitIds, technicians } = request.data
-
-  if (!visitIds || !visitIds.length)
-    throw new HttpsError('invalid-argument', 'No hay visitas seleccionadas')
-  if (visitIds.length > 450)
-    throw new HttpsError('invalid-argument', 'Máximo 450 visitas por lote.')
-
-  const { zona: userZone, role: userRole } = request.auth.token
-  const isGlobal = GLOBAL_CLIENT_ROLES.includes(userRole)
-
-  // ✅ MEJORA: Verificar que todas las visitas existen en paralelo
-  const visitDocs = await Promise.all(visitIds.map((id) => db.collection('visitas').doc(id).get()))
-
-  for (const visitDoc of visitDocs) {
-    if (!visitDoc.exists) {
-      throw new HttpsError('not-found', `La visita ${visitDoc.id} no existe.`)
-    }
-    if (!isGlobal && userZone && visitDoc.data().zona !== userZone) {
-      throw new HttpsError('permission-denied', 'No puedes asignar visitas fuera de tu zona.')
-    }
+  assertVisitManager(request)
+  const { visitIds, technicians } = request.data || {}
+  if (!Array.isArray(visitIds) || !visitIds.length || visitIds.length > 450 ||
+    visitIds.some(id => typeof id !== 'string' || !id.trim() || id.includes('/'))) {
+    throw new HttpsError('invalid-argument', 'Selecciona entre 1 y 450 visitas válidas.')
+  }
+  if (!Array.isArray(technicians) || !technicians.length ||
+    technicians.some(name => typeof name !== 'string' || !name.trim())) {
+    throw new HttpsError('invalid-argument', 'Selecciona al menos un técnico.')
   }
 
-  // Obtener zona del primer cliente
-  const firstVisitData = visitDocs[0].data()
-  let zoneToSet = firstVisitData.zona || 'Sin Zona'
-
-  if (!zoneToSet || zoneToSet === 'Sin Zona') {
-    const clientDoc = await db.collection('clientes').doc(firstVisitData.id_cliente).get()
-    if (clientDoc.exists) zoneToSet = clientDoc.data().zona || 'Sin Zona'
-  }
-
-  const batch = db.batch()
-  visitIds.forEach((id) => {
-    batch.update(db.collection('visitas').doc(id), {
-      fumigadores_asignados: technicians,
-      zona: zoneToSet,
-      updatedBy: request.auth.uid,
-      estado_visita: 'Programada',
-    })
+  const refs = [...new Set(visitIds)].map(id => db.collection('visitas').doc(id))
+  const names = [...new Set(technicians)]
+  await db.runTransaction(async transaction => {
+    const visits = await transaction.getAll(...refs)
+    for (const visit of visits) {
+      if (!visit.exists) throw new HttpsError('not-found', `La visita ${visit.id} no existe.`)
+      const data = visit.data()
+      assertVisitZoneAccess(request, data)
+      if (data.estado_visita !== 'Programada') {
+        throw new HttpsError('failed-precondition', 'Alguna visita ya no está programada. Actualiza Planeación.')
+      }
+      transaction.update(visit.ref, {
+        fumigadores_asignados: names,
+        updatedBy: request.auth.uid,
+      })
+    }
   })
-
-  await batch.commit()
-  return { message: `${visitIds.length} visitas asignadas correctamente.` }
+  return { message: `${refs.length} visitas asignadas correctamente.` }
 })
 
 exports.confirmAssistantAssignments = onCall({ cors: true }, async (request) => {
@@ -5382,6 +5530,77 @@ function visitCalendarKey(visit) {
 
 }
 
+exports.archiveVisitNotes = onDocumentWritten(
+  { document: 'visitas/{visitId}', retry: true },
+  async (event) => {
+    const before = event.data?.before?.data()
+    const after = event.data?.after?.data()
+    const notesOf = data => ({
+      notas_visita: data?.notas_visita ?? '',
+      internalNotes: data?.internalNotes ?? [],
+    })
+    const hasNotes = notes => Boolean(notes.notas_visita || notes.internalNotes.length)
+    const previous = notesOf(before)
+    const next = notesOf(after)
+    if (!hasNotes(previous) && !hasNotes(next)) return
+    if (before && after && require('node:util').isDeepStrictEqual(previous, next)) return
+
+    const versions = db.collection('visit_note_history').doc(event.params.visitId).collection('versions')
+    const key = require('node:crypto').createHash('sha256').update(event.id).digest('hex')
+    const batch = db.batch()
+    const archive = (side, data, notes) => {
+      if (!data) return
+      batch.set(versions.doc(key + '-' + side), {
+        ...notes,
+        clientId: data.id_cliente ?? null,
+        zone: data.zona ?? null,
+        lastEditedBy: data.updatedBy || data.createdBy || null,
+        eventTime: event.time,
+        operation: !before ? 'create' : !after ? 'delete' : 'update',
+        side,
+      })
+    }
+    archive('before', before, previous)
+    archive('after', after, next)
+    await batch.commit()
+  },
+)
+
+exports.checkVisitCalendarSync = protectedCall('planeacion', 'view', { cors: true }, async (request, restrictions) => {
+  const { visitId, retry } = request.data || {}
+  if (retry === true) ensureModuleAccess(restrictions, 'planeacion', 'edit')
+  const { ref } = await getAuthorizedVisit(request, visitId)
+  return db.runTransaction(async transaction => {
+    const snapshot = await transaction.get(ref)
+    const visit = snapshot.data()
+    if (!visit) throw new HttpsError('not-found', 'La visita no existe.')
+    assertVisitZoneAccess(request, visit)
+    const key = visitCalendarKey(visit)
+    if (visit.googleEventId && !visit.calendarEventMissing && visit.calendarSyncedKey === key) {
+      return { status: 'synced' }
+    }
+    if (visit.calendarEventMissing) return { status: 'missing' }
+    const day = new Intl.DateTimeFormat('sv-SE', { timeZone: 'America/Bogota', dateStyle: 'short' })
+    if (visit.estado_visita !== 'Programada' || !visit.fecha_visita?.toDate ||
+      day.format(visit.fecha_visita.toDate()) < day.format(new Date()) || !visit.fumigadores_asignados?.length) {
+      return { status: 'not-required' }
+    }
+    const updatedAt = visit.updatedAt?.toMillis?.() || 0
+    const claimedAt = visit.assignmentNotificationClaimedAt?.toMillis?.() || 0
+    if (Date.now() - Math.max(updatedAt, claimedAt) < 90_000) return { status: 'pending' }
+    if (retry !== true) return {
+      status: visit.googleEventId && !visit.calendarSyncedKey && visit.assignmentNotificationKey === key &&
+        (visit.calendarSyncedAt?.toMillis?.() || 0) >= claimedAt && claimedAt > 0 ? 'linked' : 'retryable',
+    }
+
+    transaction.update(ref, {
+      assignmentNotificationKey: admin.firestore.FieldValue.delete(),
+      assignmentNotificationClaimedAt: admin.firestore.FieldValue.serverTimestamp(),
+    })
+    return { status: 'pending' }
+  })
+})
+
 exports.handleVisitWrite = onDocumentWritten(
   { document: 'visitas/{visitId}', secrets: [googleClientSecret] },
   async (event) => {
@@ -5509,236 +5728,27 @@ exports.onFumigadorWrite = onDocumentWritten('fumigadores/{fumigadorId}', (event
 
 // --- Función Programada (Cron) ---
 exports.scheduleRecurringVisits = onSchedule(
-  {
-    schedule: 'every 1 hours',
-    timeZone: 'America/Bogota',
-  },
-  async (event) => {
-    logger.info('🤖 [BOT] Iniciando generación de visitas recurrentes...')
-
-    if (process.env.ENABLE_RECURRING_VISITS_V2 !== 'true') {
-      logger.warn(
-        '🤖 [BOT] Generación recurrente V2 desactivada. Configure ENABLE_RECURRING_VISITS_V2=true cuando finalice la migración.',
-      )
-      return
-    }
-
-    const servicesSnapshot = await db.collection('servicios').get()
-    const today = new Date()
-    today.setHours(0, 0, 0, 0)
-    const horizon = new Date(today)
-    horizon.setDate(horizon.getDate() + 90)
-    let createdCount = 0
-
-    const activeServices = []
-    for (const doc of servicesSnapshot.docs) {
-      const sheet = doc.data()
-      if (!sheet.services || !sheet.clientId) continue
-
-      for (const [serviceIndex, s] of sheet.services.entries()) {
-        if (s.estado_servicio !== 'Activo' || !s.frecuencia || s.frecuencia === 'UNICA') continue
-        const recurrence = normalizeRecurrence(s)
-        const billing = normalizeBilling(s)
-        activeServices.push({
-          serviceId: s.id || `${sheet.clientId}-service-${serviceIndex + 1}`,
-          clientId: sheet.clientId,
-          clientName: sheet.clientName || 'Cliente Sistema',
-          tipoServicio: s.tipo_servicio,
-          frecuencia: s.frecuencia,
-          recurrence,
-          billing,
-          zona: sheet.zona || 'Sin Zona',
-          ubicacion: sheet.direccion || 'Sede Principal',
-        })
+  { schedule: 'every 1 hours', timeZone: 'America/Bogota', timeoutSeconds: 540 },
+  async () => {
+    if (process.env.ENABLE_RECURRING_VISITS_V2 !== 'true') return
+    const sheets = await db.collection('servicios').select('clientId').get()
+    const failures = []
+    for (const sheet of sheets.docs) {
+      try {
+        const result = await reconcileRecurringSheet(db, admin, sheet.ref, { apply: true })
+        if (result.changes.length || result.warnings.length) {
+          logger.info('Conciliacion de visitas recurrentes', {
+            sheetId: sheet.id, changes: result.changes.length, warnings: result.warnings,
+          })
+        }
+      } catch (error) {
+        failures.push(sheet.id)
+        logger.error('Error conciliando visitas recurrentes', { sheetId: sheet.id, error })
       }
     }
-
-    if (activeServices.length === 0) {
-      logger.info('🤖 [BOT] No hay servicios activos recurrentes.')
-      return
-    }
-
-    const existingKeys = new Set()
-    const existingSnapshot = await db
-      .collection('visitas')
-      .where('fecha_visita', '>=', admin.firestore.Timestamp.fromDate(today))
-      .where('fecha_visita', '<=', admin.firestore.Timestamp.fromDate(horizon))
-      .get()
-    const existingLegacyKeys = new Set()
-    existingSnapshot.forEach((doc) => {
-      const visit = doc.data()
-      const key = visit.recurrenceKey
-      if (key) existingKeys.add(key)
-      if (visit.id_cliente && visit.tipo_visita && visit.fecha_visita?.toDate) {
-        existingLegacyKeys.add(
-          `${visit.id_cliente}_${visit.tipo_visita}_${visit.fecha_visita.toDate().toISOString().slice(0, 10)}`,
-        )
-      }
-    })
-
-    const visitsToCreate = []
-    for (const service of activeServices) {
-      const occurrences = buildRecurringOccurrences(service, today, horizon)
-      occurrences.forEach((occurrence) => {
-        if (existingKeys.has(occurrence.recurrenceKey)) return
-        const legacyKey = `${service.clientId}_${service.tipoServicio}_${occurrence.date.toISOString().slice(0, 10)}`
-        if (existingLegacyKeys.has(legacyKey)) return
-        existingKeys.add(occurrence.recurrenceKey)
-        existingLegacyKeys.add(legacyKey)
-        visitsToCreate.push({ service, ...occurrence })
-      })
-    }
-
-    const BATCH_LIMIT = 450
-    for (let i = 0; i < visitsToCreate.length; i += BATCH_LIMIT) {
-      const batch = db.batch()
-      visitsToCreate.slice(i, i + BATCH_LIMIT).forEach(({ service, date, period, sequence, recurrenceKey }) => {
-        const ref = db.collection('visitas').doc()
-        batch.set(ref, {
-          serviceId: service.serviceId,
-          id_cliente: service.clientId,
-          nombre_cliente: service.clientName,
-          fecha_visita: admin.firestore.Timestamp.fromDate(date),
-          tipo_visita: service.tipoServicio,
-          estado_visita: 'Programada',
-          estado_facturacion: 'Pendiente',
-          periodoServicio: period,
-          secuenciaPeriodo: sequence,
-          recurrenceKey,
-          recurrenceVersion: 2,
-          billingModel: service.billing.model,
-          periodValue: service.billing.periodValue,
-          includedVisits: service.billing.includedVisits,
-          additionalVisitValue: service.billing.additionalVisitValue,
-          valor_servicio: service.billing.model === 'PER_VISIT'
-            ? Number(service.billing.additionalVisitValue || 0)
-            : 0,
-          createdBy: 'SYSTEM',
-          createdAt: admin.firestore.FieldValue.serverTimestamp(),
-          fumigadores_asignados: [],
-          zona: service.zona,
-          ubicacion: service.ubicacion,
-        })
-        createdCount++
-      })
-      await batch.commit()
-    }
-
-    logger.info(`🤖 [BOT] Finalizado. Visitas recurrentes creadas: ${createdCount}`)
+    if (failures.length) throw new Error('Fallaron ' + failures.length + ' fichas de servicio.')
   },
 )
-
-function normalizeRecurrence(service) {
-  const legacyUnit = ['SEMANAL', 'QUINCENAL'].includes(service.frecuencia) ? 'WEEK' : 'MONTH'
-  const legacyInterval = {
-    BIMENSUAL: 2,
-    TRIMESTRAL: 3,
-    SEMESTRAL: 6,
-    ANUAL: 12,
-  }[service.frecuencia] || (service.frecuencia === 'QUINCENAL' ? 2 : 1)
-  const configured = service.recurrence || {}
-  return {
-    unit: configured.unit || legacyUnit,
-    interval: Math.max(1, Number(configured.interval) || legacyInterval),
-    visitsPerPeriod: Math.max(1, Number(configured.visitsPerPeriod) || 1),
-    preferredDays: Array.isArray(configured.preferredDays) ? configured.preferredDays : [],
-    schedulingMode: configured.schedulingMode || 'FLEXIBLE',
-    toleranceDays: Math.max(0, Number(configured.toleranceDays) || 2),
-    allowWeekends: configured.allowWeekends === true,
-  }
-}
-
-function normalizeBilling(service) {
-  const configured = service.billing || {}
-  const value = Math.max(0, Number(service.valor) || 0)
-  const model = configured.model || 'PER_VISIT'
-  return {
-    model,
-    periodValue: Math.max(0, Number(configured.periodValue) || (model === 'PER_VISIT' ? 0 : value)),
-    includedVisits: Math.max(1, Number(configured.includedVisits) || 1),
-    additionalVisitValue: Math.max(0, Number(configured.additionalVisitValue) || value),
-  }
-}
-
-function buildRecurringOccurrences(service, startDate, horizon) {
-  const { recurrence } = service
-  const occurrences = []
-  const periodDates = new Map()
-  const cursor = new Date(startDate)
-  cursor.setHours(0, 0, 0, 0)
-  if (recurrence.unit === 'MONTH') cursor.setDate(1)
-  while (cursor <= horizon) {
-    const period = recurrence.unit === 'WEEK'
-      ? getIsoWeekPeriod(cursor)
-      : `${cursor.getFullYear()}-${String(cursor.getMonth() + 1).padStart(2, '0')}`
-    if (!periodDates.has(period)) periodDates.set(period, [])
-    if (recurrence.unit === 'WEEK') {
-      cursor.setDate(cursor.getDate() + 7 * recurrence.interval)
-    } else {
-      cursor.setMonth(cursor.getMonth() + recurrence.interval)
-    }
-  }
-
-  for (const period of periodDates.keys()) {
-    const [year, monthOrWeek] = period.split('-').map(Number)
-    const dates = []
-    if (recurrence.unit === 'WEEK') {
-      const weekStart = getDateFromIsoWeek(year, monthOrWeek)
-      for (let i = 0; i < recurrence.visitsPerPeriod; i++) {
-        const preferred = recurrence.preferredDays.length
-          ? recurrence.preferredDays[i % recurrence.preferredDays.length]
-          : undefined
-        const offset = Number.isFinite(preferred) ? preferred : Math.floor((i * 6) / recurrence.visitsPerPeriod)
-        const date = new Date(weekStart)
-        date.setDate(date.getDate() + offset)
-        dates.push(date)
-      }
-    } else {
-      const daysInMonth = new Date(year, monthOrWeek, 0).getDate()
-      for (let i = 0; i < recurrence.visitsPerPeriod; i++) {
-        const preferred = recurrence.preferredDays[i]
-        const day = Math.min(
-          daysInMonth,
-          Math.max(1, Number(preferred) || Math.round(((i + 1) * daysInMonth) / (recurrence.visitsPerPeriod + 1))),
-        )
-        const date = new Date(year, monthOrWeek - 1, day)
-        if (!recurrence.allowWeekends && (date.getDay() === 0 || date.getDay() === 6)) {
-          date.setDate(date.getDate() + (date.getDay() === 6 ? 2 : 1))
-        }
-        dates.push(date)
-      }
-    }
-    dates
-      .filter((date) => date >= startDate && date <= horizon)
-      .forEach((date, index) => {
-        const sequence = index + 1
-        occurrences.push({
-          date,
-          period,
-          sequence,
-          recurrenceKey: `${service.serviceId}_${period}_${sequence}`,
-        })
-      })
-  }
-  return occurrences
-}
-
-function getIsoWeekPeriod(date) {
-  const copy = new Date(date)
-  copy.setHours(0, 0, 0, 0)
-  copy.setDate(copy.getDate() + 3 - ((copy.getDay() + 6) % 7))
-  const weekYear = copy.getFullYear()
-  const firstThursday = new Date(weekYear, 0, 4)
-  const week = 1 + Math.round(((copy - firstThursday) / 86400000 - 3 + ((firstThursday.getDay() + 6) % 7)) / 7)
-  return `${weekYear}-${week}`
-}
-
-function getDateFromIsoWeek(year, week) {
-  const date = new Date(year, 0, 4)
-  date.setDate(date.getDate() + (week - 1) * 7 - ((date.getDay() + 6) % 7))
-  date.setHours(0, 0, 0, 0)
-  return date
-}
 
 /**
  * Tarea programada para realizar backup de Firestore.
@@ -6024,6 +6034,52 @@ exports.completeVisit = protectedCall('planeacion', 'edit', { cors: true }, asyn
     throw new HttpsError('internal', 'Ocurrió un error al completar la visita.')
   }
 })
+
+exports.logVisitHistoryChanges = onDocumentUpdated(
+  { document: 'visitas/{visitId}', retry: true },
+  async event => {
+    const before = event.data?.before.data()
+    const after = event.data?.after.data()
+    if (!before || !after) return
+
+    const date = new Intl.DateTimeFormat('es-CO', {
+      dateStyle: 'medium', timeStyle: 'short', timeZone: 'America/Bogota',
+    })
+    const visitTime = value => {
+      const time = value?.toDate?.() || new Date(value || NaN)
+      return Number.isFinite(+time) ? date.format(time) : 'Sin fecha'
+    }
+    const names = value => (Array.isArray(value) ? [...new Set(value)].sort().join(', ') : '') || 'Sin asignar'
+    const changes = [
+      ['Horario', visitTime(before.fecha_visita), visitTime(after.fecha_visita)],
+      ['Duración', before.duracion_minutos ?? 60, after.duracion_minutos ?? 60],
+      ['Técnicos', names(before.fumigadores_asignados), names(after.fumigadores_asignados)],
+      ['Estado', before.estado_visita, after.estado_visita],
+      ['Servicio', before.tipo_visita, after.tipo_visita],
+      ['Sede', before.sucursal || before.ubicacion, after.sucursal || after.ubicacion],
+    ].filter(([, previous, next]) => previous !== next)
+      .map(([label, previous, next]) => label + ': ' + (previous || '—') + ' → ' + (next || '—'))
+
+    if ((before.notas_visita || '') !== (after.notas_visita || '')) changes.push('Se actualizó la nota de la visita.')
+    if (!require('node:util').isDeepStrictEqual(before.internalNotes || [], after.internalNotes || [])) {
+      changes.push('Se actualizaron las notas internas.')
+    }
+    if (!changes.length) return
+    const actor = before.estado_visita !== after.estado_visita && after.estado_visita === 'Realizada'
+      ? after.completedBy : after.updatedBy
+    const author = actor
+      ? await resolveVisitHistoryAuthor(actor)
+      : { userName: 'Sistema o usuario no registrado', userEmail: '' }
+    const key = require('node:crypto').createHash('sha256').update(event.id).digest('hex')
+    await event.data.after.ref.collection('history').doc(key).set({
+      action: 'UPDATE_VISIT',
+      details: changes.join('\n'),
+      timestamp: admin.firestore.Timestamp.fromDate(new Date(event.time)),
+      actorUid: actor || null,
+      ...author,
+    })
+  },
+)
 
 exports.logVisitCreation = onDocumentCreated('visitas/{visitId}', async (event) => {
   const visitData = event.data.data()
@@ -6754,10 +6810,25 @@ exports.saveServiceSheet = protectedCall('servicios', 'view',
       if (!canSetPrice && value > 0 && Number(previous?.valor || 0) !== value) {
         throw new HttpsError('permission-denied', 'No tienes permiso para asignar ese precio.')
       }
+      const previousById = existingServices.find((item, storedIndex) =>
+        (item.id || sheetData.clientId + '-service-' + (storedIndex + 1)) === serviceId,
+      )
+      if (previousById && require('node:util').isDeepStrictEqual(
+        { ...previousById, id: serviceId }, { ...service, id: serviceId },
+      )) return { ...previousById, id: serviceId }
+      if (service.recurrence?.startDate && !parseDay(service.recurrence.startDate)) {
+        throw new HttpsError('invalid-argument', 'La fecha inicial de la recurrencia no es valida.')
+      }
+      const recurrence = normalizeRecurrence(service,
+        parseDay(previousById?.recurrence?.startDate) ||
+        (previousById && (colombiaDay(previousById.createdAt) || colombiaDay(existingSheet?.createdAt))) ||
+        colombiaDay(new Date()),
+      )
       return {
         ...service,
         id: serviceId,
         valor: canSetPrice ? value : Number(previous?.valor || 0),
+        ...(recurrence ? { recurrence } : {}),
         sucursales_asignadas: assignedBranches,
       }
     })
@@ -7021,61 +7092,9 @@ exports.onVisitCompletedCheckService = onDocumentUpdated('visitas/{visitId}', as
   }
 })
 
-/**
- * Trigger: Cuando un servicio pasa a Inactivo, cancela automáticamente
- * las visitas futuras programadas para ese servicio.
- */
+/** Reconciles pending automatic visits when the service catalog changes. */
 exports.onServiceInactiveCancelVisits = onDocumentUpdated('servicios/{sheetId}', async (event) => {
-  const beforeData = event.data.before.data()
-  const afterData = event.data.after.data()
-
-  const servicesBefore = beforeData.services || []
-  const servicesAfter = afterData.services || []
-
-  // Encontrar servicios que acaban de pasar a "Inactivo"
-  const deactivatedServices = servicesAfter
-    .filter((afterSvc) => {
-      const beforeSvc = servicesBefore.find((s) => s.tipo_servicio === afterSvc.tipo_servicio)
-      return (
-        beforeSvc &&
-        beforeSvc.estado_servicio === 'Activo' &&
-        afterSvc.estado_servicio === 'Inactivo'
-      )
-    })
-    .map((s) => s.tipo_servicio)
-
-  if (deactivatedServices.length === 0) return null
-
-  const clientId = afterData.clientId
-  const now = new Date()
-
-  try {
-    // Buscar visitas futuras programadas para esos servicios
-    const visitsSnapshot = await admin
-      .firestore()
-      .collection('visitas')
-      .where('id_cliente', '==', clientId)
-      .where('estado_visita', '==', 'Programada')
-      .where('tipo_visita', 'in', deactivatedServices)
-      .where('fecha_visita', '>=', now)
-      .get()
-
-    if (visitsSnapshot.empty) return null
-
-    const batch = admin.firestore().batch()
-    visitsSnapshot.forEach((doc) => {
-      batch.update(doc.ref, {
-        estado_visita: 'Cancelada',
-        notas_realizacion: 'Cancelada automáticamente: El servicio fue suspendido/inactivado.',
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-      })
-    })
-
-    await batch.commit()
-    logger.info(
-      `Se cancelaron ${visitsSnapshot.size} visitas futuras para el cliente ${clientId} por servicios inactivos.`,
-    )
-  } catch (error) {
-    logger.error('Error al cancelar visitas por inactivación de servicio:', error)
-  }
+  if (process.env.ENABLE_RECURRING_VISITS_V2 !== 'true') return
+  if (require('node:util').isDeepStrictEqual(event.data.before.data()?.services, event.data.after.data()?.services)) return
+  await reconcileRecurringSheet(db, admin, event.data.after.ref, { apply: true })
 })
