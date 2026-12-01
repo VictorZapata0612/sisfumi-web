@@ -38,6 +38,7 @@ const categories = [
   { id: 'business', label: 'Datos de negocio', icon: 'fa-building' },
   { id: 'users', label: 'Usuarios y acceso', icon: 'fa-users-cog', admin: true },
   { id: 'integrations', label: 'Integraciones', icon: 'fa-link' },
+  { id: 'siigo', label: 'Siigo', icon: 'fa-file-invoice-dollar', admin: true },
   { id: 'appearance', label: 'Apariencia', icon: 'fa-adjust' },
   { id: 'audit', label: 'Auditoría', icon: 'fa-clipboard-list', admin: true },
 ] as const
@@ -51,6 +52,9 @@ const accessLoaded = ref(false)
 const accessBusy = ref(false)
 const accessError = ref('')
 const canManageAccess = computed(() => authStore.userRole === 'Administrador')
+const siigoStatus = ref<{ configured: boolean; connected: boolean } | null>(null)
+const siigoStatusBusy = ref(false)
+const siigoStatusError = ref('')
 const accessActions = [
   { id: 'view', label: 'Ver' }, { id: 'create', label: 'Crear' }, { id: 'edit', label: 'Editar' },
   { id: 'delete', label: 'Eliminar' }, { id: 'export', label: 'Exportar' },
@@ -153,6 +157,18 @@ const isAdminOrJefe = computed(() =>
 
 const visibleCategories = computed(() => categories.filter((item) => !('admin' in item) || isAdminOrJefe.value))
 
+async function refreshSiigoStatus() {
+  siigoStatusBusy.value = true
+  siigoStatusError.value = ''
+  try {
+    siigoStatus.value = await settingsStore.fetchSiigoStatus()
+  } catch (error) {
+    siigoStatusError.value = error instanceof Error ? error.message : 'No se pudo consultar el estado de Siigo.'
+  } finally {
+    siigoStatusBusy.value = false
+  }
+}
+
 const canEditBusinessData = computed(() =>
   [
     'Administrador',
@@ -171,6 +187,7 @@ onMounted(async () => {
     settingsStore.fetchUsers()
     settingsStore.fetchIntegrations()
     fetchLogs() // Cargar logs iniciales
+    void refreshSiigoStatus()
   } else if (authStore.user?.uid) {
     settingsStore.fetchOwnIntegrationStatus(authStore.user.uid)
   }
@@ -605,6 +622,33 @@ const exportLogsToExcel = () => {
             </button>
           </fieldset>
         </form>
+      </section>
+
+      <!-- Datos de Negocio -->
+      <section v-if="isAdminOrJefe" v-show="section === 'siigo'" class="settings-card space-y-5 p-5">
+        <div class="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <h2 class="flex items-center gap-2 text-lg font-bold"><i class="fas fa-file-invoice-dollar text-[var(--settings-accent)]" aria-hidden="true"></i>Siigo Nube · Colombia</h2>
+            <p class="settings-muted mt-1 max-w-3xl text-sm">Consulta terceros, vincula el cliente y la sucursal que corresponden a SisFumi, y revisa facturas y sus PDF. Esta integración no crea ni modifica datos en Siigo.</p>
+          </div>
+          <button type="button" class="btn btn-secondary" :disabled="siigoStatusBusy" @click="refreshSiigoStatus">
+            <i class="fas" :class="siigoStatusBusy ? 'fa-spinner fa-spin' : 'fa-rotate'" aria-hidden="true"></i>
+            {{ siigoStatusBusy ? 'Consultando…' : 'Comprobar conexión' }}
+          </button>
+        </div>
+        <p v-if="siigoStatusError" role="alert" class="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-300">{{ siigoStatusError }}</p>
+        <div class="flex flex-wrap items-center gap-3 rounded-lg border border-[var(--shell-border)] bg-[var(--shell-input)] p-4">
+          <span class="size-2.5 rounded-full" :class="siigoStatus?.connected ? 'bg-green-500' : 'bg-amber-500'" aria-hidden="true"></span>
+          <div>
+            <p class="text-sm font-bold">{{ siigoStatus?.connected ? 'Siigo conectado' : siigoStatus?.configured === false ? 'Faltan credenciales de API' : 'Estado pendiente de comprobar' }}</p>
+            <p class="settings-muted text-xs">{{ siigoStatus?.connected ? 'SisFumi pudo consultar la API de Siigo.' : 'Las credenciales se provisionan como secretos de Firebase Functions y nunca se guardan en este navegador ni en Firestore.' }}</p>
+          </div>
+        </div>
+        <div class="grid gap-3 rounded-lg border border-[var(--shell-border)] p-4 text-sm sm:grid-cols-2">
+          <div><p class="font-bold">1. Credenciales seguras</p><p class="settings-muted mt-1">Configura los secretos <code>SIIGO_USERNAME</code> y <code>SIIGO_ACCESS_KEY</code> en Firebase Functions.</p></div>
+          <div><p class="font-bold">2. Acceso API en Siigo</p><p class="settings-muted mt-1">Genera las credenciales en Siigo Nube → Alianzas e integraciones → Credenciales de integración a plataformas digitales.</p></div>
+        </div>
+        <p class="settings-muted text-xs">La consulta de facturas está disponible para Administrador, Jefe y Coordinador Nacional; la configuración de esta integración, para Administrador y Jefe.</p>
       </section>
 
       <!-- Datos de Negocio -->

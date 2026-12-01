@@ -21,6 +21,17 @@ type Report = {
     technicians: ReportRow[]
     zones: ReportRow[]
   }
+  siigoReconciliation?: {
+    linkedClientsWithCompletedVisits: number
+    completedVisits: number
+    linkedVisits: number
+    unlinkedVisits: number
+    includedVisits: number
+    invoiceCount: number
+    linkedInvoiceValue: number
+    monthly: { completed: number; linked: number; unlinked: number; included: number }[]
+    invoices: { invoiceId: string; invoiceName: string; invoiceDate: string; clientName: string; invoiceTotal: number; linkedVisits: number; includedVisits: number }[]
+  }
 }
 
 const tabs = [
@@ -29,6 +40,7 @@ const tabs = [
   { id: 'clients', label: 'Clientes', icon: 'fa-users' },
   { id: 'technicians', label: 'Técnicos', icon: 'fa-hard-hat' },
   { id: 'billing', label: 'Resumen económico', icon: 'fa-file-invoice' },
+  { id: 'siigo', label: 'Ejecución · Siigo', icon: 'fa-link' },
 ] as const
 type Tab = (typeof tabs)[number]['id']
 const settings = useSettingsStore()
@@ -70,10 +82,12 @@ const breakdownTitle = computed(() => ({
   clients: 'Visitas por cliente',
   technicians: 'Visitas asignadas por técnico',
   billing: 'Clientes con mayor facturación',
+  siigo: 'Conciliación de visitas con Siigo',
 })[active.value])
 const breakdown = computed(() => {
+  if (active.value === 'siigo') return []
   if (!ops.value) return []
-  return ({ summary: ops.value.zones, services: ops.value.services, clients: ops.value.clients, technicians: ops.value.technicians, billing: [] })[active.value]
+  return ({ summary: ops.value.zones, services: ops.value.services, clients: ops.value.clients, technicians: ops.value.technicians, billing: [], siigo: [] })[active.value]
 })
 const statusRows = computed(() => ops.value ? [
   { label: 'Programadas', value: ops.value.statuses.scheduled },
@@ -121,6 +135,30 @@ function reportTables() {
       group('Asignaciones por técnico', operational.technicians),
     )
   }
+  if (data.siigoReconciliation) {
+    const siigo = data.siigoReconciliation
+    tables.push({
+      title: 'Ejecución frente a Siigo', columns: ['Indicador', 'Visitas / valor'], rows: [
+        ['Clientes Siigo con visitas realizadas', siigo.linkedClientsWithCompletedVisits],
+        ['Visitas realizadas de clientes Siigo', siigo.completedVisits],
+        ['Visitas vinculadas a factura Siigo', siigo.linkedVisits],
+        ['Visitas realizadas sin vínculo Siigo', siigo.unlinkedVisits],
+        ['Refuerzos incluidos sin cobro aparte', siigo.includedVisits],
+        ['Facturas Siigo asociadas', siigo.invoiceCount],
+        ['Valor completo de las facturas asociadas (no prorrateado)', siigo.linkedInvoiceValue],
+      ],
+    }, {
+      title: 'Ejecución mensual frente a Siigo', columns: ['Mes', 'Realizadas', 'Con factura Siigo', 'Sin vínculo Siigo', 'Incluidas'],
+      rows: months.map((month, index) => {
+        const item = siigo.monthly[index]
+        return [month, item?.completed ?? 0, item?.linked ?? 0, item?.unlinked ?? 0, item?.included ?? 0]
+      }),
+    }, {
+      title: 'Facturas Siigo vinculadas a visitas del periodo',
+      columns: ['Factura', 'Cliente', 'Fecha', 'Visitas vinculadas', 'Incluidas', 'Valor total factura'],
+      rows: siigo.invoices.map((invoice) => [invoice.invoiceName, invoice.clientName, invoice.invoiceDate, invoice.linkedVisits, invoice.includedVisits, invoice.invoiceTotal]),
+    })
+  }
   tables.push({
     title: 'Resumen económico',
     columns: ['Indicador', 'Total COP'],
@@ -163,7 +201,7 @@ async function exportReport(format: 'pdf' | 'xlsx') {
     <header class="flex flex-wrap items-center justify-between gap-4 py-2">
       <div class="flex items-center gap-3">
         <span class="report-icon grid size-12 place-items-center rounded-xl text-xl"><i class="fas fa-chart-column" aria-hidden="true"></i></span>
-        <div><h1 class="text-2xl font-extrabold tracking-tight sm:text-3xl">Reportes</h1><p class="muted mt-1 text-sm">Consulta la operación por año y zona.</p></div>
+        <div><h1 class="text-2xl font-extrabold tracking-tight sm:text-3xl">Reportes</h1><p class="muted mt-1 text-sm">Consulta la operación y su vínculo con facturas de Siigo por año y zona.</p></div>
       </div>
       <div v-if="report && auth.canAccess('reportes', 'export')" class="flex flex-wrap gap-2">
         <button type="button" class="report-button" :disabled="loading || exporting" @click="exportReport('pdf')"><i class="fas fa-file-pdf" aria-hidden="true"></i> Descargar PDF</button>
@@ -248,6 +286,32 @@ async function exportReport(format: 'pdf' | 'xlsx') {
           </div>
         </section>
       </template>
+
+      <template v-if="active === 'siigo' && report.siigoReconciliation">
+        <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+          <article class="panel p-4"><p class="muted text-sm">Realizadas · clientes Siigo</p><p class="mt-1 text-2xl font-extrabold">{{ number.format(report.siigoReconciliation.completedVisits) }}</p></article>
+          <article class="panel p-4"><p class="muted text-sm">Vinculadas a factura</p><p class="mt-1 text-2xl font-extrabold">{{ number.format(report.siigoReconciliation.linkedVisits) }}</p></article>
+          <article class="panel p-4"><p class="muted text-sm">Sin vínculo Siigo</p><p class="mt-1 text-2xl font-extrabold">{{ number.format(report.siigoReconciliation.unlinkedVisits) }}</p></article>
+          <article class="panel p-4"><p class="muted text-sm">Refuerzos incluidos</p><p class="mt-1 text-2xl font-extrabold">{{ number.format(report.siigoReconciliation.includedVisits) }}</p></article>
+        </div>
+        <section class="panel overflow-hidden">
+          <div class="p-4"><h2 class="font-bold">Ejecución mensual frente a Siigo</h2><p class="muted mt-1 text-xs">Solo visitas realizadas de clientes actualmente vinculados con Siigo.</p></div>
+          <div class="overflow-x-auto"><table class="report-table w-full text-left text-sm">
+            <thead><tr><th scope="col">Mes</th><th scope="col">Realizadas</th><th scope="col">Con factura Siigo</th><th scope="col">Sin vínculo</th><th scope="col">Incluidas</th></tr></thead>
+            <tbody><tr v-for="(month, index) in months" :key="month"><td>{{ month }}</td><td>{{ number.format(report.siigoReconciliation.monthly[index]?.completed ?? 0) }}</td><td>{{ number.format(report.siigoReconciliation.monthly[index]?.linked ?? 0) }}</td><td>{{ number.format(report.siigoReconciliation.monthly[index]?.unlinked ?? 0) }}</td><td>{{ number.format(report.siigoReconciliation.monthly[index]?.included ?? 0) }}</td></tr></tbody>
+          </table></div>
+        </section>
+        <section class="panel overflow-hidden">
+          <div class="p-4"><h2 class="font-bold">Facturas Siigo asociadas</h2><p class="muted mt-1 text-xs">El valor corresponde al total completo de cada factura vinculada, no está distribuido entre sus visitas.</p></div>
+          <div class="overflow-x-auto"><table class="report-table w-full text-left text-sm">
+            <thead><tr><th scope="col">Factura</th><th scope="col">Cliente</th><th scope="col">Fecha</th><th scope="col">Visitas</th><th scope="col">Incluidas</th><th scope="col">Valor total</th></tr></thead>
+            <tbody><tr v-for="invoice in report.siigoReconciliation.invoices" :key="invoice.invoiceId"><td class="font-semibold">{{ invoice.invoiceName }}</td><td>{{ invoice.clientName }}</td><td>{{ invoice.invoiceDate || '—' }}</td><td>{{ number.format(invoice.linkedVisits) }}</td><td>{{ number.format(invoice.includedVisits) }}</td><td>{{ money.format(invoice.invoiceTotal) }}</td></tr>
+              <tr v-if="!report.siigoReconciliation.invoices.length"><td colspan="6" class="muted text-center">No hay facturas Siigo vinculadas a visitas realizadas en este periodo.</td></tr></tbody>
+          </table></div>
+        </section>
+        <p class="muted text-xs">La sección refleja las asociaciones guardadas en SisFumi; no sustituye el estado de pago que Siigo reporta en la ficha del cliente.</p>
+      </template>
+      <p v-if="active === 'siigo' && !report.siigoReconciliation" class="panel muted p-4 text-sm">Actualiza las Cloud Functions para consultar esta sección.</p>
 
       <section v-if="active === 'billing' || ops" class="panel overflow-hidden">
         <div class="flex flex-wrap items-center justify-between gap-2 p-4">

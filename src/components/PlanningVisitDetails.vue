@@ -209,6 +209,11 @@ function formatHistoryDate(value: unknown) {
 
     <div class="space-y-3 p-4">
       <template v-if="tab === 'Detalle'">
+        <section v-if="visit.siigoInvoice" class="rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs">
+          <p class="font-bold text-emerald-800 dark:text-emerald-200"><i class="fas fa-file-invoice-dollar mr-1" aria-hidden="true"></i>Vinculada a factura Siigo</p>
+          <p class="mt-1 font-semibold">{{ visit.siigoInvoice.invoiceName }} · {{ visit.siigoInvoice.invoiceDate || 'Sin fecha' }}</p>
+          <p class="mt-1 text-[var(--shell-muted)]">{{ visit.siigoInvoice.includedInInvoice ? 'Refuerzo / incluida, sin cobro aparte' : 'Visita asociada a la factura' }}</p>
+        </section>
         <details v-if="hasRecurrence" class="rounded-lg border border-[var(--shell-border)] p-2.5 text-xs">
           <summary class="cursor-pointer font-bold">Recurrencia y cobertura</summary>
           <dl class="mt-2 space-y-1 break-words">

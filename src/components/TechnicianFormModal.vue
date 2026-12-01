@@ -151,8 +151,6 @@ function handleDelete() {
       <!-- Form Content -->
       <form id="technician-editor" @submit.prevent="handleSubmit" class="tech-form-body min-h-0 space-y-4 overflow-y-auto p-4 sm:p-5">
 
-        <div class="grid gap-5 md:grid-cols-[3fr_2fr]">
-          <div class="space-y-4">
         <!-- Error Message -->
         <div v-if="formError" role="alert" class="bg-red-500/10 border border-red-500/30 rounded-lg p-4 flex gap-3">
           <i class="fas fa-exclamation-circle text-red-400 flex-shrink-0 mt-0.5"></i>

@@ -158,3 +158,34 @@ La configuración de Firebase está centralizada en [src/firebase/config.ts](src
 - `src/stores`: estado global con Pinia.
 - `src/router`: rutas de la aplicación.
 - `src/firebase`: inicialización de Firebase.
+# Integración de Siigo Nube Colombia
+
+La integración inicial solo consulta Siigo. Las credenciales se guardan en Firebase Secret Manager y no en el frontend ni en Firestore.
+
+Antes de desplegar las Cloud Functions, configura los secretos desde la raíz del proyecto:
+
+```powershell
+firebase functions:secrets:set SIIGO_USERNAME
+firebase functions:secrets:set SIIGO_ACCESS_KEY
+```
+
+Firebase solicitará el valor de cada secreto de forma interactiva. No lo agregues al repositorio, a `.env.local` ni a mensajes. Después despliega las funciones:
+
+```powershell
+firebase deploy --only functions
+```
+
+Las credenciales API se generan en Siigo Nube, en **Alianzas e integraciones → Credenciales de integración a plataformas digitales**. SisFumi consulta terceros por NIT, permite vincular el cliente y sucursal, lista sus facturas y descarga sus PDF. No crea ni edita terceros o documentos en Siigo.
+
+En Planeación se pueden asociar facturas existentes de Siigo con visitas realizadas. Esa relación se almacena en SisFumi; el reporte anual muestra visitas vinculadas, visitas sin asociación y refuerzos incluidos, filtrados por año y zona. El valor de cada factura se presenta completo y no se distribuye entre las visitas asociadas.
+
+## Publicar el frontend en Hostinger
+
+El script `npm run deploy:hostinger` genera el build de Vite y despliega el contenido de `dist` a un sitio existente de Hostinger usando el CLI oficial. La primera vez, instala el CLI de Hostinger en PowerShell y autentícate:
+
+```powershell
+irm https://github.com/hostinger/api-cli/releases/latest/download/install.ps1 | iex
+hostinger auth login
+```
+
+Después ejecuta `npm run deploy:hostinger`. En el primer despliegue selecciona el plan y dominio correctos; Hostinger guarda esa asociación para los siguientes despliegues. El despliegue reemplaza los archivos publicados del sitio seleccionado.

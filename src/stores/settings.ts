@@ -29,6 +29,15 @@ export interface WorkspacePreferences {
   company: { name: string; nit: string; email: string; phone: string; logo: string }
   operations: { durationMinutes: number; reminderHours: number; opensAt: string; closesAt: string }
 }
+export interface SiigoCustomerMatch {
+  id: string
+  identification: string
+  checkDigit: string
+  name: string
+  commercialName: string
+  branchOffice: number
+  active: boolean
+}
 
 const defaultPreferences: WorkspacePreferences = {
   company: { name: 'Control Total IPH', nit: '', email: '', phone: '', logo: '' },
@@ -101,6 +110,16 @@ export const useSettingsStore = defineStore('settings', () => {
   async function saveWorkspacePreferences(value: WorkspacePreferences) {
     await httpsCallable(functions, 'saveWorkspacePreferences')(value)
     await fetchWorkspacePreferences()
+  }
+
+  async function fetchSiigoStatus() {
+    const result = await httpsCallable(functions, 'getSiigoStatus')()
+    return result.data as { configured: boolean; connected: boolean }
+  }
+
+  async function searchSiigoCustomers(nit: string) {
+    const result = await httpsCallable(functions, 'searchSiigoCustomers')({ nit })
+    return result.data as SiigoCustomerMatch[]
   }
 
   async function getUserAccess(uid: string) {
@@ -301,6 +320,7 @@ export const useSettingsStore = defineStore('settings', () => {
     undoRoleChange,
     fetchUsers,
     fetchOwnIntegrationStatus, ownCalendar, workspacePreferences, fetchWorkspacePreferences, saveWorkspacePreferences, getUserAccess, saveUserAccess,
+    fetchSiigoStatus, searchSiigoCustomers,
     updateUserConfiguration,
     updateUserStatus,
   }

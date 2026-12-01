@@ -9,6 +9,7 @@ import { storeToRefs } from 'pinia'
 import VisitFormModal from '@/components/VisitFormModal.vue'
 import PlanningDayAgenda from '@/components/PlanningDayAgenda.vue'
 import PlanningVisitDetails from '@/components/PlanningVisitDetails.vue'
+import SiigoVisitLinkModal from '@/components/SiigoVisitLinkModal.vue'
 import { useToast } from '@/composables/useToast'
 import { useDialog } from '@/composables/useDialog'
 import { useRoute, useRouter } from 'vue-router'
@@ -59,6 +60,7 @@ const selectedCalendarUid = ref('internal')
 
 const showCreateModal = ref(false)
 const showEditModal = ref(false)
+const showSiigoLinkModal = ref(false)
 const editingVisit = ref<any>(null)
 const externalEvent = ref<{ title: string; start: Date; end: Date; link?: string }>()
 const externalDialog = ref<HTMLDialogElement>()
@@ -94,6 +96,7 @@ async function refreshMoveSync(retry = false) {
   }
 }
 const isCompleting = ref<string | null>(null)
+const canLinkSiigoInvoices = computed(() => ['Administrador', 'Jefe', 'Coordinador Nacional'].includes(authStore.userRole || ''))
 
 // --- Estados UI ---
 const showDayDetailsModal = ref(false) // Para móvil
@@ -899,6 +902,10 @@ const handleQuickComplete = (visit: Visit) => {
         <p class="text-sm text-[var(--shell-muted)] mt-1">Gestión de agenda y rutas</p>
       </div>
 
+      <button v-if="canLinkSiigoInvoices" type="button" class="planning-secondary shrink-0" @click="showSiigoLinkModal = true">
+        <i class="fas fa-link mr-2" aria-hidden="true"></i>Vincular factura Siigo
+      </button>
+
         <button v-if="authStore.canAccess('planeacion', 'create')"
           @click="openCreateModal"
           class="planning-primary shrink-0"
@@ -1667,6 +1674,9 @@ const handleQuickComplete = (visit: Visit) => {
       @delete="handleDeleteVisit"
     />
 
+    <SiigoVisitLinkModal :show="showSiigoLinkModal" :clients="planningStore.clients"
+      @close="showSiigoLinkModal = false" @linked="loadData" />
+
     <!-- Tooltip (Solo Desktop) -->
     <div
       v-if="hoveredDay"
@@ -1711,6 +1721,8 @@ const handleQuickComplete = (visit: Visit) => {
 .planning-icon, .day-count { color: var(--planning-accent); background: var(--planning-tint); }
 .planning-primary { display: inline-flex; min-height: 2.5rem; align-items: center; justify-content: center; padding: 0.45rem 0.8rem; border-radius: 0.55rem; background: #c7000c; color: #fff; font-size: 0.85rem; font-weight: 700; }
 .planning-primary:hover { background: #a9000a; }
+.planning-secondary { display: inline-flex; min-height: 2.5rem; align-items: center; justify-content: center; padding: 0.45rem 0.8rem; border: 1px solid var(--shell-border); border-radius: 0.55rem; background: var(--shell-surface); color: var(--shell-text); font-size: 0.85rem; font-weight: 700; }
+.planning-secondary:hover { background: var(--shell-input); }
 .calendar-panel { min-height: 32rem; }
 .planning-layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; align-items: start; }
 @media (min-width: 1024px) {

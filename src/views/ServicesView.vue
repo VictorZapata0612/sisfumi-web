@@ -301,6 +301,7 @@ const getBranchNamesForRequest = (branchIds?: string[], clientId?: string) => {
             <tbody>
               <tr v-for="{ service, index } in visibleServices" :key="service.id ?? index">
                 <td><button type="button" class="service-link text-left font-bold" @click="openDetail(service, index)">{{ service.tipo_servicio }}</button>
+                  <p v-if="service.siigoProductCode" class="muted mt-1 text-xs">Siigo · {{ service.siigoProductCode }}</p>
                   <p v-if="service.estado_servicio === 'Activo' && service.frecuencia !== 'UNICA'" class="muted mt-1 text-xs">Revisar agenda</p></td>
                 <td>{{ service.frecuencia }}</td>
                 <td>{{ getBranchNames(service.sucursales_asignadas) }}</td>

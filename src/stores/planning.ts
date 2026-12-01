@@ -55,6 +55,7 @@ export interface Visit {
   fumigadores_asignados: string[]
   duracion_minutos?: number
   isUrgent?: boolean
+  siigoInvoice?: { invoiceId: string; invoiceName: string; invoiceDate: string; invoiceTotal: number; includedInInvoice: boolean }
   [key: string]: any // Para otros campos
 }
 
@@ -68,6 +69,28 @@ export interface Client {
   // @ts-ignore
   serviceSheet?: { services: Service[] }
   sucursales?: { id?: string; nombre: string; direccion: string; zona: string }[]
+  siigo?: { customerId: string; identification: string; branchOffice: number }
+}
+
+export interface SiigoLinkableVisit {
+  id: string
+  date: string
+  service: string
+  branch: string
+  value: number
+  serviceId: string
+}
+
+export interface SiigoInvoiceItem {
+  code: string
+  description: string
+  quantity: number
+  total: number
+}
+
+export interface SiigoVisitInvoiceSelection {
+  visitId: string
+  includedInInvoice: boolean
 }
 
 export interface Technician {
@@ -82,6 +105,10 @@ export interface Service {
   tipo_servicio: string
   frecuencia: string
   estado_servicio: 'Activo' | 'Inactivo' | 'Completado'
+  siigoProductCode?: string
+  siigoProductId?: string
+  siigoProductName?: string
+  sucursales_asignadas?: string[]
   [key: string]: any
 }
 
@@ -426,6 +453,24 @@ export const usePlanningStore = defineStore('planning', () => {
     }
   }
 
+  async function fetchSiigoLinkableVisits(clientId: string) {
+    const getVisits = httpsCallable<
+      { clientId: string },
+      { visits: SiigoLinkableVisit[] }
+    >(functions, 'getSiigoLinkableVisits')
+    const { data } = await callWithRetry(() => getVisits({ clientId }))
+    return data.visits || []
+  }
+
+  async function linkSiigoInvoiceToVisits(clientId: string, invoiceId: string, visits: SiigoVisitInvoiceSelection[]) {
+    const linkInvoice = httpsCallable<
+      { clientId: string; invoiceId: string; visits: SiigoVisitInvoiceSelection[] },
+      { success: boolean; invoiceName: string; linkedVisits: number }
+    >(functions, 'linkSiigoInvoiceToVisits')
+    const { data } = await callWithRetry(() => linkInvoice({ clientId, invoiceId, visits }))
+    return data
+  }
+
   return {
     loading,
     error,
@@ -458,5 +503,7 @@ export const usePlanningStore = defineStore('planning', () => {
     fetchVisitTemplates,
     fetchVisitHistory,
     fetchVisitAudit,
+    fetchSiigoLinkableVisits,
+    linkSiigoInvoiceToVisits,
   }
 })

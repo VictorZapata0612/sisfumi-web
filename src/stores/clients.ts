@@ -19,6 +19,7 @@ export interface Client {
   // Añadimos más campos para el perfil
   departamento?: string
   sucursales?: { nombre: string; direccion: string; zona?: string }[]
+  siigo?: { customerId: string; identification: string; branchOffice: number; linkedAt?: unknown; linkedBy?: string }
   contactoPrincipal?: { nombre: string; celular: string; email: string }
   contactoFinanciero?: { nombre: string; celular: string; email: string }
 }

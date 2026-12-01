@@ -1,0 +1,215 @@
+<script setup lang="ts">
+import { computed, nextTick, ref, watch } from 'vue'
+import { httpsCallable } from 'firebase/functions'
+import { functions } from '@/firebase/config'
+import { usePlanningStore, type Client, type SiigoInvoiceItem, type SiigoLinkableVisit } from '@/stores/planning'
+import { useToast } from '@/composables/useToast'
+
+interface SiigoInvoiceOption {
+  id: string
+  name: string
+  date: string
+  total: number
+  balance: number | null
+  annulled: boolean
+  items: SiigoInvoiceItem[]
+}
+
+const props = defineProps<{ show: boolean; clients: Client[] }>()
+const emit = defineEmits<{ close: []; linked: [] }>()
+const planning = usePlanningStore()
+const { showToast } = useToast()
+const dialog = ref<HTMLDialogElement>()
+const clientId = ref('')
+const invoiceId = ref('')
+const invoices = ref<SiigoInvoiceOption[]>([])
+const visits = ref<SiigoLinkableVisit[]>([])
+const selectedVisitIds = ref<string[]>([])
+const includedVisitIds = ref<string[]>([])
+const loading = ref(false)
+const saving = ref(false)
+const error = ref('')
+
+const linkedClients = computed(() => props.clients.filter(client => client.siigo?.identification))
+const selectedClient = computed(() => linkedClients.value.find(client => client.id === clientId.value))
+const selectedInvoice = computed(() => invoices.value.find(invoice => invoice.id === invoiceId.value))
+const selectedCount = computed(() => selectedVisitIds.value.length)
+
+function expectedProductCode(visit: SiigoLinkableVisit) {
+  const services = selectedClient.value?.serviceSheet?.services || []
+  const service = services.find(item => item.id === visit.serviceId)
+    || services.find(item => item.tipo_servicio === visit.service)
+  return service?.siigoProductCode || ''
+}
+
+watch(() => props.show, async (show) => {
+  if (show) {
+    clientId.value = ''
+    invoiceId.value = ''
+    visits.value = []
+    invoices.value = []
+    selectedVisitIds.value = []
+    includedVisitIds.value = []
+    error.value = ''
+    await nextTick()
+    dialog.value?.showModal()
+  } else if (dialog.value?.open) {
+    dialog.value.close()
+  }
+}, { flush: 'post' })
+
+async function loadClientData() {
+  invoiceId.value = ''
+  visits.value = []
+  invoices.value = []
+  selectedVisitIds.value = []
+  includedVisitIds.value = []
+  error.value = ''
+  if (!clientId.value) return
+  loading.value = true
+  try {
+    const [visitOptions, invoiceResult] = await Promise.all([
+      planning.fetchSiigoLinkableVisits(clientId.value),
+      httpsCallable<{ clientId: string }, { invoices: SiigoInvoiceOption[] }>(functions, 'getSiigoInvoices')({ clientId: clientId.value }),
+    ])
+    visits.value = visitOptions
+    invoices.value = invoiceResult.data.invoices.filter(invoice => !invoice.annulled)
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : 'No se pudieron cargar las facturas y visitas.'
+  } finally {
+    loading.value = false
+  }
+}
+
+function close() {
+  emit('close')
+}
+
+async function saveLink() {
+  if (!clientId.value || !invoiceId.value || !selectedVisitIds.value.length || saving.value) return
+  saving.value = true
+  error.value = ''
+  try {
+    const result = await planning.linkSiigoInvoiceToVisits(clientId.value, invoiceId.value, selectedVisitIds.value.map(visitId => ({
+      visitId,
+      includedInInvoice: includedVisitIds.value.includes(visitId),
+    })))
+    showToast({
+      title: 'Factura vinculada',
+      message: `${result.invoiceName} · ${result.linkedVisits} visitas asociadas en SisFumi.`,
+      type: 'success',
+    })
+    emit('linked')
+    emit('close')
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : 'No se pudo vincular la factura con las visitas.'
+  } finally {
+    saving.value = false
+  }
+}
+
+function formatDate(value: string) {
+  if (!value) return 'Sin fecha'
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? 'Sin fecha' : new Intl.DateTimeFormat('es-CO', { dateStyle: 'medium', timeZone: 'America/Bogota' }).format(date)
+}
+
+const currency = new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', maximumFractionDigits: 0 })
+</script>
+
+<template>
+  <dialog ref="dialog" class="siigo-link-dialog" aria-labelledby="siigo-link-title" @cancel.prevent="close">
+    <form class="siigo-link-shell" @submit.prevent="saveLink">
+      <header class="flex items-start justify-between gap-4 border-b border-[var(--shell-border)] p-5">
+        <div>
+          <p class="text-xs font-bold uppercase tracking-wide text-[var(--shell-muted)]">Planeación · Siigo</p>
+          <h2 id="siigo-link-title" class="mt-1 text-xl font-extrabold">Vincular factura existente</h2>
+          <p class="mt-1 text-sm text-[var(--shell-muted)]">Asocia una factura ya emitida en Siigo con visitas realizadas. SisFumi no crea ni modifica la factura.</p>
+        </div>
+        <button type="button" class="siigo-link-button" aria-label="Cerrar" @click="close">×</button>
+      </header>
+
+      <div class="min-h-0 space-y-4 overflow-y-auto p-5">
+        <label class="grid gap-1 text-sm font-semibold">Cliente vinculado con Siigo
+          <select v-model="clientId" class="siigo-link-field" :disabled="loading || saving" required @change="loadClientData">
+            <option value="">Selecciona un cliente</option>
+            <option v-for="client in linkedClients" :key="client.id" :value="client.id">{{ client.nombreComercial }} · NIT {{ client.siigo?.identification }} · Sucursal Siigo {{ client.siigo?.branchOffice ?? 0 }}</option>
+          </select>
+        </label>
+
+        <div v-if="loading" class="rounded-lg border border-[var(--shell-border)] p-6 text-center text-sm text-[var(--shell-muted)]" role="status">
+          <i class="fas fa-spinner fa-spin mr-2" aria-hidden="true"></i>Consultando Siigo y las visitas realizadas…
+        </div>
+
+        <template v-else-if="clientId">
+          <label class="grid gap-1 text-sm font-semibold">Factura de Siigo
+            <select v-model="invoiceId" class="siigo-link-field" :disabled="saving || !invoices.length" required>
+              <option value="">Selecciona una factura</option>
+              <option v-for="invoice in invoices" :key="invoice.id" :value="invoice.id">{{ invoice.name }} · {{ formatDate(invoice.date) }} · {{ currency.format(invoice.total || 0) }} · saldo {{ currency.format(invoice.balance || 0) }}</option>
+            </select>
+          </label>
+
+          <section class="overflow-hidden rounded-xl border border-[var(--shell-border)]" aria-label="Visitas realizadas disponibles">
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--shell-border)] bg-[var(--shell-input)] px-4 py-3">
+              <div><h3 class="font-bold">Visitas para asociar</h3><p class="text-xs text-[var(--shell-muted)]">{{ selectedCount }} seleccionadas</p></div>
+              <button type="button" class="siigo-link-button text-xs" :disabled="!visits.length" @click="selectedVisitIds = selectedVisitIds.length === visits.length ? [] : visits.map(visit => visit.id)">{{ selectedVisitIds.length === visits.length && visits.length ? 'Quitar selección' : 'Seleccionar todas' }}</button>
+            </div>
+            <p v-if="!visits.length" class="p-5 text-sm text-[var(--shell-muted)]">No hay visitas realizadas y disponibles para este cliente.</p>
+            <ul v-else class="divide-y divide-[var(--shell-border)]">
+              <li v-for="visit in visits" :key="visit.id" class="grid gap-2 p-3 sm:grid-cols-[1fr_auto] sm:items-center">
+                <label class="flex min-w-0 items-start gap-3 text-sm">
+                  <input v-model="selectedVisitIds" :value="visit.id" type="checkbox" class="mt-1 accent-red-700" :disabled="saving" />
+                  <span class="min-w-0"><strong class="block">{{ visit.service }}</strong><span class="block text-xs text-[var(--shell-muted)]">{{ formatDate(visit.date) }} · {{ visit.branch }}<template v-if="visit.value"> · {{ currency.format(visit.value) }}</template></span>
+                    <span v-if="expectedProductCode(visit)" class="mt-1 block text-xs" :class="selectedInvoice?.items?.some(item => item.code === expectedProductCode(visit)) ? 'text-emerald-400' : 'text-amber-400'">
+                      Código {{ expectedProductCode(visit) }} · {{ selectedInvoice ? (selectedInvoice.items?.some(item => item.code === expectedProductCode(visit)) ? 'aparece en esta factura' : 'no aparece en esta factura') : 'pendiente de comparar' }}
+                    </span>
+                  </span>
+                </label>
+                <label class="flex items-center gap-2 pl-7 text-xs text-[var(--shell-muted)] sm:pl-0">
+                  <input v-model="includedVisitIds" :value="visit.id" type="checkbox" class="accent-amber-600" :disabled="saving || !selectedVisitIds.includes(visit.id)" />
+                  Refuerzo / incluido, sin cobro aparte
+                </label>
+              </li>
+            </ul>
+          </section>
+
+          <p v-if="selectedInvoice" class="rounded-lg border border-[var(--shell-border)] bg-[var(--shell-input)] p-3 text-xs text-[var(--shell-muted)]">
+            Se validará que {{ selectedInvoice.name }} pertenezca al cliente y sucursal Siigo seleccionados. La vinculación solo se guarda en SisFumi.
+          </p>
+          <section v-if="selectedInvoice?.items?.length" class="rounded-xl border border-[var(--shell-border)] p-3">
+            <h3 class="text-sm font-bold">Líneas de la factura seleccionada</h3>
+            <ul class="mt-2 max-h-36 space-y-1 overflow-y-auto text-xs text-[var(--shell-muted)]">
+              <li v-for="(item, index) in selectedInvoice.items" :key="`${item.code}:${index}`" class="flex justify-between gap-3">
+                <span><strong>{{ item.code || 'Sin código' }}</strong> · {{ item.description }} × {{ item.quantity }}</span>
+                <span class="shrink-0">{{ currency.format(item.total || 0) }}</span>
+              </li>
+            </ul>
+          </section>
+        </template>
+
+        <p v-if="!linkedClients.length" class="rounded-lg border border-amber-500/30 bg-amber-500/10 p-4 text-sm">Primero vincula un cliente y su sucursal con Siigo desde Clientes → ficha del cliente → Siigo.</p>
+        <p v-if="error" class="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-300" role="alert">{{ error }}</p>
+      </div>
+
+      <footer class="flex flex-wrap justify-end gap-2 border-t border-[var(--shell-border)] p-4">
+        <button type="button" class="siigo-link-button" :disabled="saving" @click="close">Cancelar</button>
+        <button type="submit" class="siigo-link-button primary" :disabled="saving || loading || !clientId || !invoiceId || !selectedCount">
+          <i v-if="saving" class="fas fa-spinner fa-spin mr-1" aria-hidden="true"></i>
+          {{ saving ? 'Validando y vinculando…' : selectedCount ? `Vincular ${selectedCount} visitas` : 'Vincular visitas' }}
+        </button>
+      </footer>
+    </form>
+  </dialog>
+</template>
+
+<style scoped>
+.siigo-link-dialog { width: min(54rem, calc(100vw - 2rem)); max-width: none; max-height: calc(100dvh - 2rem); margin: auto; padding: 0; color: var(--shell-text); background: var(--shell-surface); border: 1px solid var(--shell-border); border-radius: 1rem; box-shadow: 0 24px 64px #0007; }
+.siigo-link-dialog::backdrop { background: #0009; backdrop-filter: blur(3px); }
+.siigo-link-shell { display: flex; max-height: min(52rem, calc(100dvh - 2rem)); flex-direction: column; }
+.siigo-link-field, .siigo-link-button { min-height: 2.5rem; border: 1px solid var(--shell-border); border-radius: 0.55rem; background: var(--shell-surface); color: var(--shell-text); padding: 0.45rem 0.7rem; }
+.siigo-link-field { width: 100%; }
+.siigo-link-button { font-size: 0.8rem; font-weight: 700; }
+.siigo-link-button:hover { background: var(--shell-input); }
+.siigo-link-button:disabled { opacity: 0.5; cursor: default; }
+.siigo-link-button.primary { border-color: #b8000b; background: #c7000c; color: #fff; }
+</style>
