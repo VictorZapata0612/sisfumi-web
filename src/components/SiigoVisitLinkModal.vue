@@ -4,6 +4,8 @@ import { httpsCallable } from 'firebase/functions'
 import { functions } from '@/firebase/config'
 import { usePlanningStore, type Client, type SiigoInvoiceItem, type SiigoLinkableVisit } from '@/stores/planning'
 import { useToast } from '@/composables/useToast'
+import { siigoPaymentStatus } from '@/utils/siigoInvoices'
+import SiigoPaymentBadge from '@/components/SiigoPaymentBadge.vue'
 
 interface SiigoInvoiceOption {
   id: string
@@ -13,6 +15,7 @@ interface SiigoInvoiceOption {
   balance: number | null
   annulled: boolean
   items: SiigoInvoiceItem[]
+  dueDates: string[]
 }
 
 const props = defineProps<{ show: boolean; clients: Client[] }>()
@@ -145,7 +148,7 @@ const currency = new Intl.NumberFormat('es-CO', { style: 'currency', currency: '
           <label class="grid gap-1 text-sm font-semibold">Factura de Siigo
             <select v-model="invoiceId" class="siigo-link-field" :disabled="saving || !invoices.length" required>
               <option value="">Selecciona una factura</option>
-              <option v-for="invoice in invoices" :key="invoice.id" :value="invoice.id">{{ invoice.name }} · {{ formatDate(invoice.date) }} · {{ currency.format(invoice.total || 0) }} · saldo {{ currency.format(invoice.balance || 0) }}</option>
+              <option v-for="invoice in invoices" :key="invoice.id" :value="invoice.id">{{ invoice.name }} · {{ formatDate(invoice.date) }} · {{ currency.format(invoice.total || 0) }} · {{ siigoPaymentStatus(invoice) }}</option>
             </select>
           </label>
 
@@ -173,9 +176,10 @@ const currency = new Intl.NumberFormat('es-CO', { style: 'currency', currency: '
             </ul>
           </section>
 
-          <p v-if="selectedInvoice" class="rounded-lg border border-[var(--shell-border)] bg-[var(--shell-input)] p-3 text-xs text-[var(--shell-muted)]">
-            Se validará que {{ selectedInvoice.name }} pertenezca al cliente y sucursal Siigo seleccionados. La vinculación solo se guarda en SisFumi.
-          </p>
+          <section v-if="selectedInvoice" class="grid gap-3 rounded-xl border border-[var(--shell-border)] bg-[var(--shell-input)] p-4 sm:grid-cols-[1fr_auto] sm:items-center">
+            <div><div class="flex flex-wrap items-center gap-2"><h3 class="font-bold">{{ selectedInvoice.name }}</h3><SiigoPaymentBadge :status="siigoPaymentStatus(selectedInvoice)" /></div><p class="mt-1 text-xs text-[var(--shell-muted)]">{{ formatDate(selectedInvoice.date) }} · Se comprobarán el NIT y la sucursal antes de guardar la relación.</p></div>
+            <dl class="grid grid-cols-2 gap-4 text-right text-xs"><div><dt class="text-[var(--shell-muted)]">Total factura</dt><dd class="mt-1 font-bold">{{ currency.format(selectedInvoice.total || 0) }}</dd></div><div><dt class="text-[var(--shell-muted)]">Saldo Siigo</dt><dd class="mt-1 font-bold">{{ selectedInvoice.balance == null ? 'Sin dato' : currency.format(selectedInvoice.balance) }}</dd></div></dl>
+          </section>
           <section v-if="selectedInvoice?.items?.length" class="rounded-xl border border-[var(--shell-border)] p-3">
             <h3 class="text-sm font-bold">Líneas de la factura seleccionada</h3>
             <ul class="mt-2 max-h-36 space-y-1 overflow-y-auto text-xs text-[var(--shell-muted)]">

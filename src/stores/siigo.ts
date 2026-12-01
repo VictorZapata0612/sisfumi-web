@@ -1,0 +1,79 @@
+import { ref } from 'vue'
+import { defineStore } from 'pinia'
+import { httpsCallable } from 'firebase/functions'
+import { functions } from '@/firebase/config'
+
+export interface SiigoPortfolioClient {
+  clientName: string
+  clientNames?: string[]
+  identification: string
+  branchOffice: number
+  openBalance: number
+  overdueBalance: number
+}
+
+export interface SiigoPortfolioSummary {
+  zone: string
+  linkedCustomers: number
+  processedCustomers: number
+  invoiceCount: number
+  openInvoiceCount: number
+  overdueInvoiceCount: number
+  paidInvoiceCount: number
+  unknownBalanceInvoiceCount: number
+  totalOpenBalance: number
+  totalOverdueBalance: number
+  clientsWithOverdueBalance: number
+  topOverdueClients: SiigoPortfolioClient[]
+  updatedAt: string
+  cached: boolean
+  partial: boolean
+  truncatedCustomers: number
+  failedCustomers: number
+}
+
+export const useSiigoStore = defineStore('siigo', () => {
+  const portfolio = ref<SiigoPortfolioSummary | null>(null)
+  const portfolioLoading = ref(false)
+  const portfolioError = ref('')
+  let portfolioScope = ''
+  let portfolioLoadedAt = 0
+  let activeScope = ''
+  let activeRequest: Promise<void> | undefined
+
+  async function fetchPortfolio(options: { zone?: string; forceRefresh?: boolean } = {}) {
+    const zone = options.zone || ''
+    const scope = zone || 'Todos'
+    if (portfolioLoading.value && activeRequest) {
+      if (activeScope === scope) return activeRequest
+      const pending = activeRequest
+      await pending
+      if (activeRequest) return fetchPortfolio(options)
+    }
+    if (!options.forceRefresh && portfolio.value?.zone === scope && portfolioScope === scope && Date.now() - portfolioLoadedAt < 10 * 60 * 1000) return
+    portfolioLoading.value = true
+    portfolioError.value = ''
+    activeScope = scope
+    const request = (async () => {
+      try {
+        const call = httpsCallable<{ zone?: string; forceRefresh?: boolean }, SiigoPortfolioSummary>(functions, 'getSiigoPortfolioSummary')
+        const result = await call({ zone: zone || undefined, forceRefresh: options.forceRefresh })
+        portfolio.value = result.data
+        portfolioScope = scope
+        portfolioLoadedAt = Date.now()
+      } catch (error) {
+        portfolioError.value = error instanceof Error ? error.message : 'No se pudo consultar la cartera de Siigo.'
+      } finally {
+        if (activeRequest === request) {
+          portfolioLoading.value = false
+          activeRequest = undefined
+          activeScope = ''
+        }
+      }
+    })()
+    activeRequest = request
+    return request
+  }
+
+  return { portfolio, portfolioLoading, portfolioError, fetchPortfolio }
+})

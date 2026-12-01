@@ -10,6 +10,8 @@ import { httpsCallable } from 'firebase/functions'
 import { functions } from '@/firebase/config'
 import { useSettingsStore } from '@/stores/settings'
 import { formatColombianNit } from '@/utils/colombianNit'
+import { siigoPaymentStatus as getSiigoPaymentStatus } from '@/utils/siigoInvoices'
+import SiigoPaymentBadge from '@/components/SiigoPaymentBadge.vue'
 
 const authStore = useAuthStore()
 const clientsStore = useClientsStore()
@@ -84,24 +86,23 @@ const siigoInvoiceFrom = ref('')
 const siigoInvoiceTo = ref('')
 const siigoPaymentFilter = ref('Todos')
 const siigoPaymentStatuses = ['Todos', 'Pendiente', 'Vencida', 'Pagada', 'Anulada'] as const
-const colombiaToday = () => {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'America/Bogota', year: 'numeric', month: '2-digit', day: '2-digit',
-  }).formatToParts(new Date())
-  const values = Object.fromEntries(parts.map(({ type, value }) => [type, value]))
-  return `${values.year}-${values.month}-${values.day}`
-}
 function siigoPaymentStatus(invoice: SiigoInvoice) {
-  if (invoice.annulled) return 'Anulada'
-  if (invoice.balance !== null && invoice.balance <= 0) return 'Pagada'
-  if (invoice.dueDates.some((date) => date < colombiaToday())) return 'Vencida'
-  return 'Pendiente'
+  return getSiigoPaymentStatus(invoice)
 }
 const filteredSiigoInvoices = computed(() => siigoInvoices.value.filter((invoice) =>
   (!siigoInvoiceFrom.value || invoice.date >= siigoInvoiceFrom.value) &&
   (!siigoInvoiceTo.value || invoice.date <= siigoInvoiceTo.value) &&
   (siigoPaymentFilter.value === 'Todos' || siigoPaymentStatus(invoice) === siigoPaymentFilter.value),
 ))
+const siigoClientInvoiceSummary = computed(() => {
+  const activeInvoices = siigoInvoices.value.filter((invoice) => !invoice.annulled)
+  return {
+    openBalance: activeInvoices.reduce((sum, invoice) => sum + Math.max(0, Number(invoice.balance) || 0), 0),
+    overdueCount: activeInvoices.filter((invoice) => siigoPaymentStatus(invoice) === 'Vencida').length,
+    paidCount: activeInvoices.filter((invoice) => siigoPaymentStatus(invoice) === 'Pagada').length,
+    unknownBalanceCount: activeInvoices.filter((invoice) => invoice.balance == null).length,
+  }
+})
 
 function clearSiigoInvoiceFilters() {
   siigoInvoiceFrom.value = ''
@@ -633,11 +634,16 @@ function handleSearch() {
                 </div>
               </div>
               <div class="profile-card overflow-hidden">
-                <div class="profile-card-title flex items-center justify-between gap-3"><span><i class="fas fa-file-invoice-dollar client-accent" aria-hidden="true"></i> Facturas de Siigo</span><button type="button" class="client-button" :disabled="siigoInvoicesBusy" @click="loadSiigoInvoices"><i class="fas fa-rotate" aria-hidden="true"></i>Actualizar</button></div>
+                <div class="profile-card-title flex flex-wrap items-center justify-between gap-3"><div><span><i class="fas fa-file-invoice-dollar client-accent" aria-hidden="true"></i> Facturas de Siigo</span><p class="client-muted mt-1 text-xs">{{ profile.client.siigo ? `NIT ${profile.client.siigo.identification} · sucursal ${profile.client.siigo.branchOffice}` : 'Vincula este cliente para consultar su cartera' }}</p></div><button type="button" class="client-button" :disabled="siigoInvoicesBusy || !profile.client.siigo" @click="loadSiigoInvoices"><i class="fas" :class="siigoInvoicesBusy ? 'fa-spinner fa-spin' : 'fa-rotate'" aria-hidden="true"></i>{{ siigoInvoicesBusy ? 'Consultando…' : 'Actualizar' }}</button></div>
                 <div v-if="downloadingSiigoInvoiceId" class="border-b border-[var(--shell-border)] px-4 py-3" role="status" aria-live="polite">
                   <div class="flex items-center gap-2 text-sm font-semibold"><i class="fas fa-spinner fa-spin client-accent" aria-hidden="true"></i>Descargando PDF de {{ siigoInvoices.find((invoice) => invoice.id === downloadingSiigoInvoiceId)?.name || 'la factura' }}…</div>
                   <div class="siigo-download-track mt-2 h-1.5 overflow-hidden rounded-full" aria-hidden="true"><div class="siigo-download-progress h-full rounded-full"></div></div>
                   <p class="client-muted mt-1 text-xs">Siigo está preparando el archivo. Esta operación puede tardar unos segundos.</p>
+                </div>
+                <div v-if="profile.client.siigo && siigoInvoices.length" class="grid gap-px border-b border-[var(--shell-border)] bg-[var(--shell-border)] sm:grid-cols-3">
+                  <article class="bg-[var(--shell-surface)] p-3"><p class="client-muted text-xs">Saldo pendiente conocido</p><p class="mt-1 text-lg font-extrabold tabular-nums">{{ new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', maximumFractionDigits: 0 }).format(siigoClientInvoiceSummary.openBalance) }}</p><p v-if="siigoClientInvoiceSummary.unknownBalanceCount" class="client-muted text-[11px]">{{ siigoClientInvoiceSummary.unknownBalanceCount }} facturas sin saldo informado</p></article>
+                  <article class="bg-[var(--shell-surface)] p-3"><p class="client-muted text-xs">Facturas vencidas</p><p class="mt-1 text-lg font-extrabold tabular-nums text-red-700 dark:text-red-300">{{ siigoClientInvoiceSummary.overdueCount }}</p><p class="client-muted text-[11px]">Saldo con fecha de pago superada</p></article>
+                  <article class="bg-[var(--shell-surface)] p-3"><p class="client-muted text-xs">Facturas pagadas</p><p class="mt-1 text-lg font-extrabold tabular-nums text-emerald-700 dark:text-emerald-300">{{ siigoClientInvoiceSummary.paidCount }}</p><p class="client-muted text-[11px]">Saldo en cero según Siigo</p></article>
                 </div>
                 <div v-if="profile.client.siigo && siigoInvoices.length" class="grid gap-3 border-b border-[var(--shell-border)] p-4 sm:grid-cols-[1fr_1fr_1fr_auto] sm:items-end">
                   <label class="grid gap-1 text-xs font-semibold">Desde<input v-model="siigoInvoiceFrom" :max="siigoInvoiceTo || undefined" :disabled="siigoInvoicesBusy" @change="loadSiigoInvoices" type="date" class="client-field" /></label>
@@ -650,7 +656,7 @@ function handleSearch() {
                 <p v-else-if="!profile.client.siigo" class="client-muted p-4 text-sm">Vincula este cliente y su sucursal para consultar sus facturas.</p>
                 <p v-else-if="!siigoInvoices.length" class="client-muted p-4 text-sm">No se encontraron facturas para este cliente y sucursal.</p>
                 <p v-else-if="!filteredSiigoInvoices.length" class="client-muted p-4 text-sm">No hay facturas que coincidan con estos filtros.</p>
-                <div v-else class="overflow-x-auto"><p class="client-muted px-4 pt-3 text-xs">{{ filteredSiigoInvoices.length }} de {{ siigoInvoices.length }} facturas</p><table class="clients-table w-full text-left text-sm"><thead><tr><th>Factura</th><th>Fecha</th><th>Total</th><th>Saldo</th><th>Estado de pago</th><th>PDF</th></tr></thead><tbody><tr v-for="invoice in filteredSiigoInvoices" :key="invoice.id"><td class="font-semibold">{{ invoice.name }}</td><td>{{ invoice.date || '—' }}</td><td>{{ new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', maximumFractionDigits: 0 }).format(invoice.total || 0) }}</td><td>{{ invoice.balance == null ? '—' : new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', maximumFractionDigits: 0 }).format(invoice.balance) }}</td><td><span class="siigo-payment-status" :data-status="siigoPaymentStatus(invoice)">{{ siigoPaymentStatus(invoice) }}</span></td><td><button type="button" class="client-button client-action" :disabled="Boolean(downloadingSiigoInvoiceId)" :aria-label="downloadingSiigoInvoiceId === invoice.id ? 'Descargando PDF de ' + invoice.name : 'Descargar PDF de ' + invoice.name" @click="openSiigoInvoicePdf(invoice.id)"><i class="fas" :class="downloadingSiigoInvoiceId === invoice.id ? 'fa-spinner fa-spin' : 'fa-file-pdf'" aria-hidden="true"></i>{{ downloadingSiigoInvoiceId === invoice.id ? 'Descargando…' : ' PDF' }}</button></td></tr></tbody></table></div>
+                <div v-else class="overflow-x-auto"><p class="client-muted px-4 pt-3 text-xs">{{ filteredSiigoInvoices.length }} de {{ siigoInvoices.length }} facturas</p><table class="clients-table w-full text-left text-sm"><thead><tr><th>Factura</th><th>Fecha</th><th>Total</th><th>Saldo</th><th>Estado de pago</th><th>PDF</th></tr></thead><tbody><tr v-for="invoice in filteredSiigoInvoices" :key="invoice.id"><td class="font-semibold">{{ invoice.name }}</td><td>{{ invoice.date || '—' }}</td><td>{{ new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', maximumFractionDigits: 0 }).format(invoice.total || 0) }}</td><td>{{ invoice.balance == null ? '—' : new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', maximumFractionDigits: 0 }).format(invoice.balance) }}</td><td><SiigoPaymentBadge :status="siigoPaymentStatus(invoice)" /></td><td><button type="button" class="client-button client-action" :disabled="Boolean(downloadingSiigoInvoiceId)" :aria-label="downloadingSiigoInvoiceId === invoice.id ? 'Descargando PDF de ' + invoice.name : 'Descargar PDF de ' + invoice.name" @click="openSiigoInvoicePdf(invoice.id)"><i class="fas" :class="downloadingSiigoInvoiceId === invoice.id ? 'fa-spinner fa-spin' : 'fa-file-pdf'" aria-hidden="true"></i>{{ downloadingSiigoInvoiceId === invoice.id ? 'Descargando…' : ' PDF' }}</button></td></tr></tbody></table></div>
               </div>
               <p v-if="siigoError" role="alert" class="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-300">{{ siigoError }}</p>
             </section>
@@ -730,10 +736,6 @@ function handleSearch() {
 .client-footer, .client-mobile-row + .client-mobile-row { border-top: 1px solid var(--shell-border); }
 .client-status { display: inline-block; white-space: nowrap; padding: 0.2rem 0.55rem; border-radius: 999px; font-size: 0.7rem; font-weight: 700; color: var(--shell-muted); background: var(--shell-input); }
 .client-status[data-active='true'] { color: #086534; background: #dbf2e4; }
-.siigo-payment-status { display: inline-block; white-space: nowrap; border-radius: 999px; padding: 0.2rem 0.55rem; background: var(--shell-input); color: var(--shell-muted); font-size: 0.7rem; font-weight: 700; }
-.siigo-payment-status[data-status='Pagada'] { background: #dbf2e4; color: #086534; }
-.siigo-payment-status[data-status='Vencida'] { background: #fff0d9; color: #8a4b00; }
-.siigo-payment-status[data-status='Anulada'] { background: #fce4e4; color: #9a1b1b; }
 .siigo-download-track { background: var(--shell-input); }
 .siigo-download-progress { width: 38%; background: var(--client-accent, #b8000b); animation: siigo-download-slide 1.2s ease-in-out infinite alternate; }
 @keyframes siigo-download-slide { from { transform: translateX(-65%); } to { transform: translateX(230%); } }

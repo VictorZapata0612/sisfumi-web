@@ -4,6 +4,8 @@ import { httpsCallable } from 'firebase/functions'
 import { functions } from '@/firebase/config'
 import { useAuthStore } from '@/stores/auth'
 import { useSettingsStore } from '@/stores/settings'
+import { useSiigoStore } from '@/stores/siigo'
+import { useRoute } from 'vue-router'
 import { downloadReport, type ReportCell as Cell } from '@/utils/reportExports'
 
 type ReportRow = { label: string; visits: number; completed: number }
@@ -41,12 +43,20 @@ const tabs = [
   { id: 'technicians', label: 'Técnicos', icon: 'fa-hard-hat' },
   { id: 'billing', label: 'Resumen económico', icon: 'fa-file-invoice' },
   { id: 'siigo', label: 'Ejecución · Siigo', icon: 'fa-link' },
+  { id: 'portfolio', label: 'Cartera Siigo', icon: 'fa-wallet' },
 ] as const
 type Tab = (typeof tabs)[number]['id']
 const settings = useSettingsStore()
+const siigoStore = useSiigoStore()
+const route = useRoute()
 const auth = useAuthStore()
 const year = ref(Number(new Intl.DateTimeFormat('en', { year: 'numeric', timeZone: 'America/Bogota' }).format(new Date())))
-const zone = ref('Todos')
+const zone = ref(auth.userZone && auth.userRole !== 'admin' && auth.userRole !== 'superadmin' ? auth.userZone : 'Todos')
+const zoneOptions = computed(() => {
+  const zones = settings.businessData.businessZones
+  return auth.userZone ? zones.filter((item) => item.name === auth.userZone) : zones
+})
+const canSeeAllZones = computed(() => !auth.userZone || auth.userRole === 'admin' || auth.userRole === 'superadmin')
 const years = Array.from({ length: 5 }, (_, index) => year.value - index)
 const months = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic']
 const active = ref<Tab>('summary')
@@ -83,11 +93,12 @@ const breakdownTitle = computed(() => ({
   technicians: 'Visitas asignadas por técnico',
   billing: 'Clientes con mayor facturación',
   siigo: 'Conciliación de visitas con Siigo',
+  portfolio: 'Cartera vigente de Siigo',
 })[active.value])
 const breakdown = computed(() => {
-  if (active.value === 'siigo') return []
+  if (active.value === 'siigo' || active.value === 'portfolio') return []
   if (!ops.value) return []
-  return ({ summary: ops.value.zones, services: ops.value.services, clients: ops.value.clients, technicians: ops.value.technicians, billing: [], siigo: [] })[active.value]
+  return ({ summary: ops.value.zones, services: ops.value.services, clients: ops.value.clients, technicians: ops.value.technicians, billing: [], siigo: [], portfolio: [] })[active.value]
 })
 const statusRows = computed(() => ops.value ? [
   { label: 'Programadas', value: ops.value.statuses.scheduled },
@@ -104,17 +115,32 @@ async function generate() {
   exportError.value = ''
   const filters = { year: year.value, zone: zone.value }
   try {
-    const result = await httpsCallable<typeof filters, Report>(functions, 'getAnnualBillingReport')(filters)
+    if (active.value === 'portfolio') {
+      await siigoStore.fetchPortfolio({ zone: zone.value === 'Todos' ? undefined : zone.value })
+      generatedFor.value = filters
+      return
+    }
+    const reportPromise = httpsCallable<typeof filters, Report>(functions, 'getAnnualBillingReport')(filters)
+    const portfolioPromise = siigoStore.fetchPortfolio({ zone: zone.value === 'Todos' ? undefined : zone.value })
+    const [result] = await Promise.all([reportPromise, portfolioPromise])
     report.value = result.data
     generatedFor.value = filters
   } catch (err) {
-    error.value = err instanceof Error ? err.message : 'No se pudo generar el reporte.'
+    if (active.value !== 'portfolio') {
+      error.value = err instanceof Error ? err.message : 'No se pudo generar el reporte.'
+    }
   } finally {
     loading.value = false
   }
 }
 
-onMounted(() => { void settings.fetchBusinessData() })
+onMounted(() => {
+  void settings.fetchBusinessData()
+  if (route.query.tab === 'siigo-portfolio') {
+    active.value = 'portfolio'
+    void generate()
+  }
+})
 
 function reportTables() {
   const data = report.value
@@ -157,6 +183,23 @@ function reportTables() {
       title: 'Facturas Siigo vinculadas a visitas del periodo',
       columns: ['Factura', 'Cliente', 'Fecha', 'Visitas vinculadas', 'Incluidas', 'Valor total factura'],
       rows: siigo.invoices.map((invoice) => [invoice.invoiceName, invoice.clientName, invoice.invoiceDate, invoice.linkedVisits, invoice.includedVisits, invoice.invoiceTotal]),
+    })
+  }
+  if (siigoStore.portfolio) {
+    const portfolio = siigoStore.portfolio
+    tables.push({
+      title: 'Cartera Siigo', columns: ['Indicador', 'Valor'], rows: [
+        ['Clientes vinculados consultados', portfolio.processedCustomers],
+        ['Facturas abiertas', portfolio.openInvoiceCount],
+        ['Saldo pendiente conocido', portfolio.totalOpenBalance],
+        ['Facturas vencidas', portfolio.overdueInvoiceCount],
+        ['Saldo vencido', portfolio.totalOverdueBalance],
+        ['Facturas pagadas', portfolio.paidInvoiceCount],
+        ['Facturas sin saldo informado', portfolio.unknownBalanceInvoiceCount],
+      ],
+    }, {
+      title: 'Mayores saldos vencidos en Siigo', columns: ['Cliente', 'NIT', 'Sucursal', 'Saldo pendiente', 'Saldo vencido'],
+      rows: portfolio.topOverdueClients.map((client) => [client.clientName, client.identification, client.branchOffice, client.openBalance, client.overdueBalance]),
     })
   }
   tables.push({
@@ -215,8 +258,8 @@ async function exportReport(format: 'pdf' | 'xlsx') {
       </label>
       <label class="grid min-w-48 flex-1 gap-1 text-xs font-semibold sm:flex-none">Zona
         <select v-model="zone" class="report-field" :disabled="loading">
-          <option value="Todos">Todas las zonas</option>
-          <option v-for="item in settings.businessData.businessZones" :key="item.name" :value="item.name">{{ item.name }}</option>
+          <option v-if="canSeeAllZones" value="Todos">Todas las zonas</option>
+          <option v-for="item in zoneOptions" :key="item.name" :value="item.name">{{ item.name }}</option>
         </select>
       </label>
       <button type="submit" class="report-button primary" :disabled="loading"><i class="fas fa-sync-alt" :class="{ 'fa-spin': loading }" aria-hidden="true"></i>{{ loading ? 'Generando…' : 'Generar reporte' }}</button>
@@ -231,7 +274,7 @@ async function exportReport(format: 'pdf' | 'xlsx') {
           :aria-pressed="active === tab.id" @click="active = tab.id"><i class="fas" :class="tab.icon" aria-hidden="true"></i>{{ tab.label }}</button>
       </nav>
       <p class="muted text-xs" aria-live="polite">Reporte generado · {{ generatedFor.year }} · {{ zoneLabel(generatedFor.zone) }}</p>
-      <p v-if="active !== 'billing' && !ops" class="panel muted p-4 text-sm">Los datos operativos estarán disponibles cuando se actualice la función de reportes.</p>
+      <p v-if="active !== 'billing' && active !== 'portfolio' && !ops" class="panel muted p-4 text-sm">Los datos operativos estarán disponibles cuando se actualice la función de reportes.</p>
 
       <template v-if="active === 'summary' && ops">
         <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
@@ -313,6 +356,35 @@ async function exportReport(format: 'pdf' | 'xlsx') {
       </template>
       <p v-if="active === 'siigo' && !report.siigoReconciliation" class="panel muted p-4 text-sm">Actualiza las Cloud Functions para consultar esta sección.</p>
 
+      <template v-if="active === 'portfolio'">
+        <section class="panel overflow-hidden">
+          <header class="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--shell-border)] p-4 sm:px-5">
+            <div class="flex items-center gap-3"><span class="report-icon grid size-10 place-items-center rounded-xl"><i class="fas fa-wallet" aria-hidden="true"></i></span><div><h2 class="font-bold">Cartera vigente de Siigo</h2><p class="muted mt-1 text-xs">Saldo abierto y vencimientos según las facturas consultadas en Siigo · {{ zoneLabel(generatedFor.zone) }}</p></div></div>
+            <div class="flex items-center gap-3"><span v-if="siigoStore.portfolio?.updatedAt" class="muted text-xs">{{ new Intl.DateTimeFormat('es-CO', { timeZone: 'America/Bogota', dateStyle: 'short', timeStyle: 'short' }).format(new Date(siigoStore.portfolio.updatedAt)) }}</span><button type="button" class="report-button" :disabled="siigoStore.portfolioLoading" @click="siigoStore.fetchPortfolio({ zone: generatedFor.zone === 'Todos' ? undefined : generatedFor.zone, forceRefresh: true })"><i class="fas" :class="siigoStore.portfolioLoading ? 'fa-spinner fa-spin' : 'fa-rotate'" aria-hidden="true"></i>{{ siigoStore.portfolioLoading ? 'Actualizando…' : 'Actualizar cartera' }}</button></div>
+          </header>
+          <p v-if="siigoStore.portfolioError" class="m-4 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-sm" role="alert">{{ siigoStore.portfolioError }}</p>
+          <div v-else-if="siigoStore.portfolioLoading && !siigoStore.portfolio" class="muted p-8 text-center text-sm" role="status"><i class="fas fa-spinner fa-spin mr-2" aria-hidden="true"></i>Consultando cartera en Siigo…</div>
+          <template v-else-if="siigoStore.portfolio">
+            <div class="grid gap-px bg-[var(--shell-border)] sm:grid-cols-2 xl:grid-cols-4">
+              <article class="portfolio-stat"><p class="muted text-xs">Saldo pendiente conocido</p><p class="mt-1 text-2xl font-extrabold tabular-nums">{{ money.format(siigoStore.portfolio.totalOpenBalance) }}</p><p class="muted text-xs">{{ number.format(siigoStore.portfolio.openInvoiceCount) }} facturas abiertas</p></article>
+              <article class="portfolio-stat"><p class="muted text-xs">Saldo vencido</p><p class="mt-1 text-2xl font-extrabold tabular-nums text-red-700 dark:text-red-300">{{ money.format(siigoStore.portfolio.totalOverdueBalance) }}</p><p class="muted text-xs">{{ number.format(siigoStore.portfolio.overdueInvoiceCount) }} facturas vencidas</p></article>
+              <article class="portfolio-stat"><p class="muted text-xs">Clientes con saldo vencido</p><p class="mt-1 text-2xl font-extrabold tabular-nums">{{ number.format(siigoStore.portfolio.clientsWithOverdueBalance) }}</p><p class="muted text-xs">{{ siigoStore.portfolio.processedCustomers }} de {{ siigoStore.portfolio.linkedCustomers }} clientes consultados</p></article>
+              <article class="portfolio-stat"><p class="muted text-xs">Facturas pagadas</p><p class="mt-1 text-2xl font-extrabold tabular-nums">{{ number.format(siigoStore.portfolio.paidInvoiceCount) }}</p><p class="muted text-xs">{{ number.format(siigoStore.portfolio.unknownBalanceInvoiceCount) }} sin saldo informado</p></article>
+            </div>
+            <section class="p-4 sm:p-5">
+              <div class="mb-3"><h3 class="font-bold">Clientes con mayor saldo vencido</h3><p class="muted mt-1 text-xs">Los datos de cartera son actuales; el filtro anual afecta solo la sección operativa.</p></div>
+              <div class="overflow-x-auto"><table class="report-table w-full text-left text-sm"><thead><tr><th scope="col">Cliente</th><th scope="col">NIT</th><th scope="col">Sucursal Siigo</th><th scope="col">Saldo pendiente</th><th scope="col">Saldo vencido</th></tr></thead>
+                <tbody><tr v-for="client in siigoStore.portfolio.topOverdueClients" :key="client.identification + ':' + client.branchOffice"><td class="font-semibold">{{ client.clientName }}<span v-if="client.clientNames?.length > 1" class="muted block text-xs">{{ client.clientNames.join(' · ') }}</span></td><td>{{ client.identification }}</td><td>{{ client.branchOffice }}</td><td>{{ money.format(client.openBalance) }}</td><td class="font-bold text-red-700 dark:text-red-300">{{ money.format(client.overdueBalance) }}</td></tr>
+                  <tr v-if="!siigoStore.portfolio.topOverdueClients.length"><td colspan="5" class="muted text-center">No se encontraron facturas vencidas en los clientes consultados.</td></tr></tbody>
+              </table></div>
+            </section>
+            <p v-if="siigoStore.portfolio.partial" class="border-t border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-900 dark:text-amber-100" role="status">Consulta parcial: {{ siigoStore.portfolio.failedCustomers }} clientes no respondieron, {{ siigoStore.portfolio.truncatedCustomers }} superan 100 facturas y el servicio procesa hasta 90 vinculaciones por actualización.</p>
+            <p class="muted border-t border-[var(--shell-border)] px-4 py-3 text-xs">Siigo es la fuente del saldo y del estado de pago. La consulta no emite ni modifica facturas.</p>
+          </template>
+          <p v-else class="muted p-6 text-sm">Genera o actualiza el reporte para consultar la cartera.</p>
+        </section>
+      </template>
+
       <section v-if="active === 'billing' || ops" class="panel overflow-hidden">
         <div class="flex flex-wrap items-center justify-between gap-2 p-4">
           <h2 class="font-bold">{{ breakdownTitle }}</h2>
@@ -353,6 +425,7 @@ async function exportReport(format: 'pdf' | 'xlsx') {
 .report-table th, .report-table td { padding: 0.7rem 1rem; border-bottom: 1px solid var(--shell-border); }
 .report-table th { background: var(--shell-input); font-size: 0.75rem; }
 .report-table tbody tr:hover { background: var(--shell-input); }
+.portfolio-stat { min-width: 0; background: var(--shell-surface); padding: 1rem; }
 .chart { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 0.25rem; }
 .chart-item { display: grid; text-align: center; gap: 0.25rem; }
 .chart-bars { position: relative; display: flex; align-items: end; justify-content: center; gap: 2px; height: 9rem; border-bottom: 1px solid var(--shell-border); }

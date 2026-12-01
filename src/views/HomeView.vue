@@ -4,9 +4,11 @@ import { RouterLink, useRouter } from 'vue-router'
 import { useNotificationStore } from '@/stores/notifications'
 import { useAuthStore } from '@/stores/auth'
 import { useDashboardStore } from '@/stores/dashboard'
+import { useSiigoStore } from '@/stores/siigo'
 import Chart from 'chart.js/auto'
 
 const dashboardStore = useDashboardStore()
+const siigoStore = useSiigoStore()
 const router = useRouter()
 const auth = useAuthStore()
 const notifications = useNotificationStore()
@@ -65,6 +67,18 @@ const shortcuts = [
   { label: 'Ver reportes', name: 'reportes', icon: 'fa-chart-column' },
 ]
 const visibleShortcuts = computed(() => shortcuts.filter(({ name }) => canOpen(name)))
+const canSeeSiigoPortfolio = computed(() => canOpen('reportes'))
+const portfolioZone = computed(() => {
+  const currentZone = auth.userRole === 'admin' || auth.userRole === 'superadmin' ? undefined : auth.userZone
+  return currentZone && currentZone !== 'Todas' && currentZone !== 'Todos' ? currentZone : undefined
+})
+const siigoMoney = new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', maximumFractionDigits: 0 })
+const portfolioUpdatedAt = computed(() => {
+  const date = siigoStore.portfolio?.updatedAt
+  if (!date) return ''
+  const value = new Date(date)
+  return Number.isNaN(value.getTime()) ? '' : new Intl.DateTimeFormat('es-CO', { timeZone: 'America/Bogota', dateStyle: 'short', timeStyle: 'short' }).format(value)
+})
 
 const metrics = computed(() => {
   const kpis = dashboardStore.kpis
@@ -166,6 +180,7 @@ const renderCharts = () => {
 
 onMounted(() => {
   dashboardStore.fetchDashboardData()
+  if (canSeeSiigoPortfolio.value) void siigoStore.fetchPortfolio({ zone: portfolioZone.value })
   renderCharts()
   clock = window.setInterval(() => { now.value = new Date() }, 15000)
   const shell = dashboard.value?.closest('[data-theme]')
@@ -232,6 +247,47 @@ watch(
             <p v-if="metric.detail" class="muted text-xs">{{ metric.detail }}</p>
           </div>
         </component>
+      </section>
+
+      <section v-if="canSeeSiigoPortfolio" class="panel siigo-portfolio overflow-hidden">
+        <header class="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--shell-border)] px-4 py-3 sm:px-5">
+          <div class="flex items-center gap-3">
+            <span class="siigo-portfolio-icon grid size-10 place-items-center rounded-xl"><i class="fas fa-wallet" aria-hidden="true"></i></span>
+            <div><h2 class="font-bold">Cartera Siigo</h2><p class="muted text-xs">Saldos consultados directamente en Siigo</p></div>
+          </div>
+          <div class="flex items-center gap-3">
+            <span v-if="portfolioUpdatedAt" class="muted text-xs">Actualizado {{ portfolioUpdatedAt }}</span>
+            <button type="button" class="siigo-portfolio-action" aria-label="Actualizar cartera Siigo" :disabled="siigoStore.portfolioLoading" @click="siigoStore.fetchPortfolio({ zone: portfolioZone, forceRefresh: true })">
+              <i class="fas" :class="siigoStore.portfolioLoading ? 'fa-spinner fa-spin' : 'fa-rotate'" aria-hidden="true"></i>
+              {{ siigoStore.portfolioLoading ? 'Actualizando…' : 'Actualizar' }}
+            </button>
+          </div>
+        </header>
+        <p v-if="siigoStore.portfolioError" class="m-4 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-sm" role="alert">
+          {{ siigoStore.portfolioError }} <button type="button" class="accent-link ml-1" @click="siigoStore.fetchPortfolio({ zone: portfolioZone, forceRefresh: true })">Reintentar</button>
+        </p>
+        <div v-else-if="siigoStore.portfolioLoading && !siigoStore.portfolio" class="muted p-6 text-sm" role="status"><i class="fas fa-spinner fa-spin mr-2" aria-hidden="true"></i>Consultando facturas y saldos…</div>
+        <template v-else-if="siigoStore.portfolio">
+          <div class="grid gap-px bg-[var(--shell-border)] sm:grid-cols-2 xl:grid-cols-4">
+            <article class="siigo-portfolio-stat"><p class="muted text-xs">Saldo pendiente</p><p class="mt-1 text-xl font-extrabold tabular-nums">{{ siigoMoney.format(siigoStore.portfolio.totalOpenBalance) }}</p><p class="muted text-xs">{{ siigoStore.portfolio.openInvoiceCount }} facturas abiertas</p></article>
+            <article class="siigo-portfolio-stat"><p class="muted text-xs">Saldo vencido</p><p class="mt-1 text-xl font-extrabold tabular-nums text-red-700 dark:text-red-300">{{ siigoMoney.format(siigoStore.portfolio.totalOverdueBalance) }}</p><p class="muted text-xs">{{ siigoStore.portfolio.overdueInvoiceCount }} facturas vencidas</p></article>
+            <article class="siigo-portfolio-stat"><p class="muted text-xs">Clientes con vencido</p><p class="mt-1 text-xl font-extrabold tabular-nums">{{ siigoStore.portfolio.clientsWithOverdueBalance }}</p><p class="muted text-xs">{{ siigoStore.portfolio.processedCustomers }} de {{ siigoStore.portfolio.linkedCustomers }} clientes consultados</p></article>
+            <article class="siigo-portfolio-stat"><p class="muted text-xs">Facturas pagadas</p><p class="mt-1 text-xl font-extrabold tabular-nums">{{ siigoStore.portfolio.paidInvoiceCount }}</p><p class="muted text-xs">{{ siigoStore.portfolio.invoiceCount }} facturas revisadas</p></article>
+          </div>
+          <div v-if="siigoStore.portfolio.topOverdueClients.length" class="grid gap-4 p-4 sm:p-5 lg:grid-cols-[1fr_auto] lg:items-start">
+            <div><h3 class="text-sm font-bold">Mayores saldos vencidos</h3><ul class="mt-2 divide-y divide-[var(--shell-border)]">
+              <li v-for="client in siigoStore.portfolio.topOverdueClients.slice(0, 5)" :key="client.identification + ':' + client.branchOffice" class="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
+            <span class="min-w-0"><strong>{{ client.clientName }}</strong><span v-if="client.clientNames?.length > 1" class="muted ml-1 text-xs">+{{ client.clientNames.length - 1 }} vinculados</span><span class="muted ml-2 text-xs">Sucursal {{ client.branchOffice }}</span></span><span class="font-bold tabular-nums text-red-700 dark:text-red-300">{{ siigoMoney.format(client.overdueBalance) }}</span>
+              </li>
+            </ul></div>
+            <RouterLink v-if="canOpen('reportes')" :to="{ name: 'reportes', query: { tab: 'siigo-portfolio' } }" class="accent-link text-sm">Ver cartera en Reportes →</RouterLink>
+          </div>
+          <p v-else class="muted px-4 py-4 text-sm">No hay saldos vencidos en los clientes Siigo consultados.</p>
+          <p v-if="siigoStore.portfolio.partial" class="border-t border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-800 dark:text-amber-200" role="status">
+            Consulta parcial: {{ siigoStore.portfolio.failedCustomers }} clientes no respondieron, {{ siigoStore.portfolio.truncatedCustomers }} superan 100 facturas o hay más clientes vinculados que el límite de consulta por actualización.
+          </p>
+        </template>
+        <p v-else class="muted p-5 text-sm">La cartera estará disponible al consultar Siigo.</p>
       </section>
 
       <div class="dashboard-primary grid gap-4 lg:grid-cols-[0.95fr_1.05fr]">
@@ -407,6 +463,11 @@ watch(
 .metric:nth-child(2) .kpi-icon { color: var(--shell-text); }
 .metric:nth-child(n + 3) .kpi-icon { background: #d40711; color: #fff; border-radius: 50%; }
 .metric[href]:hover { border-color: #e50914; }
+.siigo-portfolio-icon { color: var(--dashboard-accent); background: var(--dashboard-tint); }
+.siigo-portfolio-action { display: inline-flex; min-height: 2.25rem; align-items: center; gap: 0.45rem; border: 1px solid var(--shell-border); border-radius: 0.55rem; padding: 0.4rem 0.65rem; background: var(--shell-surface); font-size: 0.75rem; font-weight: 700; }
+.siigo-portfolio-action:hover { background: var(--shell-input); }
+.siigo-portfolio-action:disabled { opacity: 0.55; }
+.siigo-portfolio-stat { min-width: 0; background: var(--shell-surface); padding: 1rem; }
 .metric-icon { background: var(--dashboard-tint); color: var(--dashboard-accent); }
 .muted { color: var(--shell-muted); }
 .section-title { display: flex; align-items: center; gap: 0.55rem; font-weight: 750; }
