@@ -13,6 +13,8 @@ import {
 import { useAuthStore } from '@/stores/auth'
 import { useDialog } from '@/composables/useDialog'
 import { useToast } from '@/composables/useToast'
+import { httpsCallable } from 'firebase/functions'
+import { functions } from '@/firebase/config'
 import * as XLSX from 'xlsx'
 import { Bar } from 'vue-chartjs'
 import {
@@ -55,6 +57,21 @@ const canManageAccess = computed(() => authStore.userRole === 'Administrador')
 const siigoStatus = ref<{ configured: boolean; connected: boolean } | null>(null)
 const siigoStatusBusy = ref(false)
 const siigoStatusError = ref('')
+interface SiigoBulkResult {
+  applied: boolean
+  counts: { total: number; normalizedNits: number; linked: number; alreadyLinked: number; ambiguous: number; duplicateSisfumi: number; notFound: number; invalidNit: number; inactive: number }
+  details: {
+    clientId: string; clientName: string; nit: string; checkDigit: string; status: string; branchOffices: number[]
+    candidates?: { id: string; name: string; commercialName: string; branchOffice: number }[]
+    duplicateClientNames?: string[]
+  }[]
+  previewLimit: number
+}
+const siigoBulkResult = ref<SiigoBulkResult | null>(null)
+const siigoBulkResolutions = ref<Record<string, string>>({})
+const hasSiigoBulkResolutions = computed(() => Object.values(siigoBulkResolutions.value).some(Boolean))
+const siigoBulkBusy = ref(false)
+const siigoBulkError = ref('')
 const accessActions = [
   { id: 'view', label: 'Ver' }, { id: 'create', label: 'Crear' }, { id: 'edit', label: 'Editar' },
   { id: 'delete', label: 'Eliminar' }, { id: 'export', label: 'Exportar' },
@@ -167,6 +184,41 @@ async function refreshSiigoStatus() {
   } finally {
     siigoStatusBusy.value = false
   }
+}
+
+async function previewSiigoBulkLink() {
+  if (siigoBulkBusy.value) return
+  siigoBulkBusy.value = true
+  siigoBulkError.value = ''
+  siigoBulkResult.value = null
+  siigoBulkResolutions.value = {}
+  try {
+    const call = httpsCallable<void, SiigoBulkResult>(functions, 'previewSiigoBulkLink')
+    siigoBulkResult.value = (await call()).data
+  } catch (error) {
+    siigoBulkError.value = error instanceof Error ? error.message : 'No se pudo analizar la lista de clientes.'
+  } finally {
+    siigoBulkBusy.value = false
+  }
+}
+
+async function applySiigoBulkLink() {
+  if (siigoBulkBusy.value || !siigoBulkResult.value || siigoBulkResult.value.applied) return
+  siigoBulkBusy.value = true
+  siigoBulkError.value = ''
+  try {
+    const call = httpsCallable<{ confirm: boolean; resolutions: Record<string, string> }, SiigoBulkResult>(functions, 'applySiigoBulkLink')
+    siigoBulkResult.value = (await call({ confirm: true, resolutions: siigoBulkResolutions.value })).data
+    showToast({ title: 'Proceso masivo completado', message: `${siigoBulkResult.value.counts.normalizedNits} NIT normalizados · ${siigoBulkResult.value.counts.linked} vínculos creados.`, type: 'success' })
+  } catch (error) {
+    siigoBulkError.value = error instanceof Error ? error.message : 'No se pudo completar la vinculación masiva.'
+  } finally {
+    siigoBulkBusy.value = false
+  }
+}
+
+function siigoBulkStatus(status: string) {
+  return ({ uniqueMatch: 'Coincidencia única', manualMatch: 'Sucursal elegida', ambiguous: 'Varias sucursales Siigo', duplicateSisfumi: 'NIT duplicado en SisFumi', notFound: 'Sin coincidencia' } as Record<string, string>)[status] || status
 }
 
 const canEditBusinessData = computed(() =>
@@ -648,6 +700,54 @@ const exportLogsToExcel = () => {
           <div><p class="font-bold">1. Credenciales seguras</p><p class="settings-muted mt-1">Configura los secretos <code>SIIGO_USERNAME</code> y <code>SIIGO_ACCESS_KEY</code> en Firebase Functions.</p></div>
           <div><p class="font-bold">2. Acceso API en Siigo</p><p class="settings-muted mt-1">Genera las credenciales en Siigo Nube → Alianzas e integraciones → Credenciales de integración a plataformas digitales.</p></div>
         </div>
+        <section class="space-y-4 rounded-xl border border-[var(--shell-border)] p-4" aria-labelledby="siigo-bulk-title">
+          <div>
+            <h3 id="siigo-bulk-title" class="font-bold">Normalizar NIT y vincular clientes en lote</h3>
+            <p class="settings-muted mt-1 text-sm">Separa el dígito de verificación (ej. 900410413-2 → NIT 900410413, dígito 2) y vincula automáticamente solo si existe una única coincidencia exacta de NIT, dígito y sucursal en Siigo. Las sucursales ambiguas quedan para revisión manual.</p>
+          </div>
+          <div class="flex flex-wrap gap-2">
+            <button type="button" class="btn btn-secondary" :disabled="siigoBulkBusy" @click="previewSiigoBulkLink">
+              <i class="fas" :class="siigoBulkBusy ? 'fa-spinner fa-spin' : 'fa-search'" aria-hidden="true"></i>
+              {{ siigoBulkBusy ? 'Analizando clientes…' : 'Previsualizar cambios' }}
+            </button>
+            <button v-if="siigoBulkResult && !siigoBulkResult.applied" type="button" class="btn btn-primary" :disabled="siigoBulkBusy || (!siigoBulkResult.counts.normalizedNits && !siigoBulkResult.counts.linked && !hasSiigoBulkResolutions)" @click="applySiigoBulkLink">
+              <i class="fas" :class="siigoBulkBusy ? 'fa-spinner fa-spin' : 'fa-link'" aria-hidden="true"></i>
+              {{ siigoBulkBusy ? 'Aplicando…' : 'Normalizar y vincular coincidencias únicas' }}
+            </button>
+            <span v-if="siigoBulkResult?.applied" class="self-center text-sm font-semibold text-emerald-500" role="status">Proceso aplicado.</span>
+          </div>
+          <p v-if="siigoBulkError" class="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-300" role="alert">{{ siigoBulkError }}</p>
+          <template v-if="siigoBulkResult">
+            <dl class="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+              <div class="rounded-lg bg-[var(--shell-input)] p-3"><dt class="settings-muted text-xs">Clientes revisados</dt><dd class="text-lg font-bold">{{ siigoBulkResult.counts.total }}</dd></div>
+              <div class="rounded-lg bg-[var(--shell-input)] p-3"><dt class="settings-muted text-xs">NIT por normalizar</dt><dd class="text-lg font-bold">{{ siigoBulkResult.counts.normalizedNits }}</dd></div>
+              <div class="rounded-lg bg-[var(--shell-input)] p-3"><dt class="settings-muted text-xs">Coincidencias únicas</dt><dd class="text-lg font-bold">{{ siigoBulkResult.counts.linked }}</dd></div>
+              <div class="rounded-lg bg-[var(--shell-input)] p-3"><dt class="settings-muted text-xs">Ya vinculados</dt><dd class="text-lg font-bold">{{ siigoBulkResult.counts.alreadyLinked }}</dd></div>
+              <div class="rounded-lg bg-[var(--shell-input)] p-3"><dt class="settings-muted text-xs">Varias sucursales</dt><dd class="text-lg font-bold">{{ siigoBulkResult.counts.ambiguous }}</dd></div>
+              <div class="rounded-lg bg-[var(--shell-input)] p-3"><dt class="settings-muted text-xs">NIT duplicado en SisFumi</dt><dd class="text-lg font-bold">{{ siigoBulkResult.counts.duplicateSisfumi }}</dd></div>
+              <div class="rounded-lg bg-[var(--shell-input)] p-3"><dt class="settings-muted text-xs">Sin coincidencia</dt><dd class="text-lg font-bold">{{ siigoBulkResult.counts.notFound }}</dd></div>
+              <div class="rounded-lg bg-[var(--shell-input)] p-3"><dt class="settings-muted text-xs">NIT inválido o ausente</dt><dd class="text-lg font-bold">{{ siigoBulkResult.counts.invalidNit }}</dd></div>
+              <div class="rounded-lg bg-[var(--shell-input)] p-3"><dt class="settings-muted text-xs">Clientes inactivos</dt><dd class="text-lg font-bold">{{ siigoBulkResult.counts.inactive }}</dd></div>
+            </dl>
+            <section class="rounded-lg border border-[var(--shell-border)] p-3">
+              <div class="mb-2"><h4 class="text-sm font-semibold">Revisar clientes y elegir sucursal Siigo</h4><p class="settings-muted mt-1 text-xs">La lista muestra hasta {{ siigoBulkResult.previewLimit }} clientes. En cada caso ambiguo, el selector aparece debajo del nombre.</p></div>
+              <ul class="max-h-80 divide-y divide-[var(--shell-border)] overflow-y-auto text-xs">
+                <li v-for="item in siigoBulkResult.details" :key="item.clientId" class="flex flex-wrap justify-between gap-2 py-2">
+                  <span><strong>{{ item.clientName }}</strong> · {{ item.nit }}<template v-if="item.checkDigit">-{{ item.checkDigit }}</template></span>
+                  <span>{{ siigoBulkStatus(item.status) }}<template v-if="item.branchOffices.length"> · sucursal{{ item.branchOffices.length > 1 ? 'es' : '' }} {{ item.branchOffices.join(', ') }}</template></span>
+                  <span v-if="item.status === 'duplicateSisfumi' && item.duplicateClientNames?.length" class="settings-muted basis-full">También aparece en: {{ item.duplicateClientNames.filter(name => name !== item.clientName).join(', ') }}</span>
+                  <label v-if="item.status === 'ambiguous' && item.candidates?.length" class="grid basis-full gap-1 text-xs font-semibold sm:grid-cols-[auto_1fr] sm:items-center">
+                    <span>Selecciona la sucursal correcta:</span>
+                    <select v-model="siigoBulkResolutions[item.clientId]" class="input-field-dark p-2">
+                      <option value="">Dejar pendiente de revisión</option>
+                      <option v-for="candidate in item.candidates" :key="candidate.id" :value="candidate.id">{{ candidate.commercialName || candidate.name || 'Tercero Siigo' }} · sucursal {{ candidate.branchOffice }}</option>
+                    </select>
+                  </label>
+                </li>
+              </ul>
+            </section>
+          </template>
+        </section>
         <p class="settings-muted text-xs">La consulta de facturas está disponible para Administrador, Jefe y Coordinador Nacional; la configuración de esta integración, para Administrador y Jefe.</p>
       </section>
 

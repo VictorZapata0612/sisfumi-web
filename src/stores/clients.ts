@@ -13,13 +13,14 @@ export interface Client {
   estado: string
   razonSocial?: string
   nit?: string
+  checkDigit?: string
   numeroIdentificacion?: string
   tipo?: string
   createdAt?: string | { seconds?: number; _seconds?: number }
   // Añadimos más campos para el perfil
   departamento?: string
   sucursales?: { nombre: string; direccion: string; zona?: string }[]
-  siigo?: { customerId: string; identification: string; branchOffice: number; linkedAt?: unknown; linkedBy?: string }
+  siigo?: { customerId: string; identification: string; checkDigit?: string; branchOffice: number; linkedAt?: unknown; linkedBy?: string }
   contactoPrincipal?: { nombre: string; celular: string; email: string }
   contactoFinanciero?: { nombre: string; celular: string; email: string }
 }

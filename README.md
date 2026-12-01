@@ -179,6 +179,8 @@ Las credenciales API se generan en Siigo Nube, en **Alianzas e integraciones →
 
 En Planeación se pueden asociar facturas existentes de Siigo con visitas realizadas. Esa relación se almacena en SisFumi; el reporte anual muestra visitas vinculadas, visitas sin asociación y refuerzos incluidos, filtrados por año y zona. El valor de cada factura se presenta completo y no se distribuye entre las visitas asociadas.
 
+En Configuración → Siigo, **Previsualizar cambios** revisa el NIT y los posibles vínculos masivos antes de escribir. La aplicación separa el dígito de verificación del NIT y crea vínculos solo cuando existe una coincidencia única en Siigo. Los casos con varias sucursales, NIT duplicado en SisFumi o sin coincidencia se dejan para revisión manual. La ejecución modifica documentos de clientes en Firestore, no terceros en Siigo.
+
 ## Publicar el frontend en Hostinger
 
 El script `npm run deploy:hostinger` genera el build de Vite y despliega el contenido de `dist` a un sitio existente de Hostinger usando el CLI oficial. La primera vez, instala el CLI de Hostinger en PowerShell y autentícate:

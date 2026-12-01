@@ -4,6 +4,7 @@ import { ref, watch, computed } from 'vue'
 import { httpsCallable } from 'firebase/functions'
 import { functions } from '@/firebase/config'
 import { normalizeNit, normalizePhone, isValidEmail } from '@/utils/clientValidators'
+import { formatColombianNit, parseColombianNit } from '@/utils/colombianNit'
 import {
   ZONAS,
   ALIADOS,
@@ -37,6 +38,7 @@ const form = ref({
   nombreComercial: '',
   razonSocial: '',
   nit: '' as string | number,
+  checkDigit: '',
   tipo: 'Directo',
   aliado: '',
   tipoDirecto: '',
@@ -68,7 +70,8 @@ const loadInitialData = async () => {
       form.value = {
         ...form.value,
         ...client,
-        nit: client.nit || (client as any).numeroIdentificacion || ''
+        nit: formatColombianNit(client.nit || (client as any).numeroIdentificacion || '', client.checkDigit || ''),
+        checkDigit: client.checkDigit || '',
       }
       handleDepartmentChange()
     } else {
@@ -77,6 +80,7 @@ const loadInitialData = async () => {
         nombreComercial: '',
         razonSocial: '',
         nit: '',
+        checkDigit: '',
         tipo: 'Directo',
         aliado: '',
         tipoDirecto: '',
@@ -145,7 +149,9 @@ const handleSave = async () => {
   const errors: string[] = []
 
   // Normalizar
-  form.value.nit = normalizeNit(String(form.value.nit))
+  const parsedNit = parseColombianNit(form.value.nit, form.value.checkDigit)
+  form.value.nit = parsedNit.identification
+  form.value.checkDigit = parsedNit.checkDigit
   form.value.contactoPrincipal.celular = normalizePhone(form.value.contactoPrincipal.celular)
   form.value.contactoFinanciero.celular = normalizePhone(form.value.contactoFinanciero.celular)
   form.value.contactoPrincipal.email = form.value.contactoPrincipal.email.trim()

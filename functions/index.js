@@ -588,7 +588,11 @@ exports.saveWorkspacePreferences = onCall({ cors: true }, async (request) => {
 
 // Siigo API: the credentials stay in Secret Manager and are only used by these
 // read-only server functions. Customer links are stored in Firestore by SisFumi.
-async function siigoRequest(path, options = {}) {
+let cachedSiigoToken = null
+let cachedSiigoTokenExpiresAt = 0
+
+async function getSiigoToken() {
+  if (cachedSiigoToken && Date.now() < cachedSiigoTokenExpiresAt) return cachedSiigoToken
   const username = siigoUsername.value()
   const accessKey = siigoAccessKey.value()
   if (!username || !accessKey) {
@@ -604,14 +608,24 @@ async function siigoRequest(path, options = {}) {
     throw new HttpsError('failed-precondition', 'Siigo rechazó las credenciales configuradas.')
   }
   const tokenData = await tokenResponse.json()
-  const response = await fetch(`https://api.siigo.com/v1${path}`, {
+  cachedSiigoToken = tokenData.access_token
+  cachedSiigoTokenExpiresAt = Date.now() + 23 * 60 * 60 * 1000
+  return cachedSiigoToken
+}
+
+async function siigoRequest(path, options = {}) {
+  let accessToken = await getSiigoToken()
+  const sendRequest = (token) => fetch(`https://api.siigo.com/v1${path}`, {
     ...options,
-    headers: {
-      Authorization: `Bearer ${tokenData.access_token}`,
-      'Partner-Id': 'Sisfumi',
-      ...(options.headers || {}),
-    },
+    headers: { Authorization: `Bearer ${token}`, 'Partner-Id': 'Sisfumi', ...(options.headers || {}) },
   })
+  let response = await sendRequest(accessToken)
+  if (response.status === 401) {
+    cachedSiigoToken = null
+    cachedSiigoTokenExpiresAt = 0
+    accessToken = await getSiigoToken()
+    response = await sendRequest(accessToken)
+  }
   if (!response.ok) {
     logger.error('Siigo API request failed', { path, status: response.status })
     if (response.status === 401) throw new HttpsError('failed-precondition', 'La autorización de Siigo expiró o fue rechazada.')
@@ -622,6 +636,16 @@ async function siigoRequest(path, options = {}) {
 
 function normalizeNit(value) {
   return String(value || '').replace(/[^\d]/g, '')
+}
+
+function parseSiigoNit(value, fallbackCheckDigit = '') {
+  const compact = String(value || '').trim().replace(/[.\s]/g, '')
+  const withCheckDigit = compact.match(/^(\d+)-(\d)$/)
+  if (withCheckDigit) return { identification: withCheckDigit[1], checkDigit: withCheckDigit[2] }
+  return {
+    identification: compact.replace(/\D/g, ''),
+    checkDigit: String(fallbackCheckDigit || '').replace(/\D/g, '').slice(-1),
+  }
 }
 
 function ensureSiigoRole(request) {
@@ -643,11 +667,11 @@ exports.getSiigoStatus = onCall({ cors: callableCorsOrigins, invoker: 'public', 
 
 exports.searchSiigoCustomers = onCall({ cors: callableCorsOrigins, invoker: 'public', secrets: [siigoUsername, siigoAccessKey] }, async (request) => {
   ensureSiigoRole(request)
-  const nit = normalizeNit(request.data?.nit)
+  const { identification: nit, checkDigit } = parseSiigoNit(request.data?.nit, request.data?.checkDigit)
   if (nit.length < 3 || nit.length > 20) throw new HttpsError('invalid-argument', 'Escribe un NIT válido para buscar en Siigo.')
   const response = await siigoRequest(`/customers?${new URLSearchParams({ identification: nit, active: 'true', type: 'Customer', page: '1', page_size: '100' })}`)
   const data = await response.json()
-  return (data.results || []).map((customer) => ({
+  return (data.results || []).filter((customer) => !checkDigit || String(customer.check_digit || '') === checkDigit).map((customer) => ({
     id: customer.id,
     identification: customer.identification,
     checkDigit: customer.check_digit || '',
@@ -674,14 +698,177 @@ exports.linkSiigoCustomer = onCall({ cors: callableCorsOrigins, invoker: 'public
   if (typeof clientId !== 'string' || !clientId || clientId.includes('/') || typeof siigoCustomerId !== 'string' || !siigoCustomerId || !/^[\da-f-]{36}$/i.test(siigoCustomerId)) {
     throw new HttpsError('invalid-argument', 'Selecciona un cliente de Siigo válido.')
   }
-  const nit = normalizeNit(identification)
+  const siigoNit = parseSiigoNit(identification, request.data?.checkDigit)
+  const nit = siigoNit.identification
   if (!nit || !Number.isInteger(Number(branchOffice)) || Number(branchOffice) < 0) throw new HttpsError('invalid-argument', 'El NIT o la sucursal de Siigo no son válidos.')
   const clientRef = db.collection('clientes').doc(clientId)
   const client = await clientRef.get()
   if (!client.exists) throw new HttpsError('not-found', 'No se encontró el cliente de SisFumi.')
-  if (normalizeNit(client.data().nit || client.data().numeroIdentificacion) !== nit) throw new HttpsError('failed-precondition', 'El NIT del cliente cambió. Actualiza la ficha antes de vincularlo.')
-  await clientRef.set({ siigo: { customerId: siigoCustomerId, identification: nit, branchOffice: Number(branchOffice), linkedAt: admin.firestore.FieldValue.serverTimestamp(), linkedBy: request.auth.uid } }, { merge: true })
+  const clientNit = parseSiigoNit(client.data().nit || client.data().numeroIdentificacion, client.data().checkDigit)
+  if (clientNit.identification !== nit || (clientNit.checkDigit && siigoNit.checkDigit && clientNit.checkDigit !== siigoNit.checkDigit)) throw new HttpsError('failed-precondition', 'El NIT o dígito de verificación del cliente no coincide con Siigo.')
+  await clientRef.set({ siigo: { customerId: siigoCustomerId, identification: nit, checkDigit: siigoNit.checkDigit, branchOffice: Number(branchOffice), linkedAt: admin.firestore.FieldValue.serverTimestamp(), linkedBy: request.auth.uid } }, { merge: true })
   return { success: true }
+})
+
+async function buildSiigoBulkLinkPlan() {
+  const siigoCustomers = []
+  const pageSize = 100
+  for (let page = 1; page <= 90; page++) {
+    const query = new URLSearchParams({ active: 'true', type: 'Customer', page: String(page), page_size: String(pageSize) })
+    const response = await siigoRequest(`/customers?${query}`)
+    const data = await response.json()
+    const results = Array.isArray(data.results) ? data.results : []
+    siigoCustomers.push(...results.filter((customer) => customer.active !== false))
+    if (results.length < pageSize) return siigoCustomers
+  }
+  throw new HttpsError('resource-exhausted', 'Siigo tiene más de 9.000 terceros activos. El proceso masivo necesita dividirse antes de aplicarse.')
+}
+
+async function runSiigoBulkLink({ apply, uid, resolutions = {} }) {
+  const siigoCustomers = await buildSiigoBulkLinkPlan()
+  const customersByNit = new Map()
+  for (const customer of siigoCustomers) {
+    const identification = normalizeNit(customer.identification)
+    if (!identification) continue
+    const matches = customersByNit.get(identification) || []
+    matches.push(customer)
+    customersByNit.set(identification, matches)
+  }
+
+  const clients = []
+  let cursor = null
+  while (true) {
+    let query = db.collection('clientes').orderBy(admin.firestore.FieldPath.documentId()).limit(400)
+    if (cursor) query = query.startAfter(cursor)
+    const snapshot = await query.get()
+    clients.push(...snapshot.docs)
+    if (snapshot.size < 400) break
+    cursor = snapshot.docs[snapshot.docs.length - 1]
+  }
+
+  const clientNitCounts = new Map()
+  const duplicateClientNames = new Map()
+  for (const clientDoc of clients) {
+    const client = clientDoc.data()
+    if (client.estado === 'Inactivo') continue
+    const parsed = parseSiigoNit(client.nit || client.numeroIdentificacion || '', client.checkDigit)
+    if (!parsed.identification) continue
+    const key = parsed.identification
+    clientNitCounts.set(key, (clientNitCounts.get(key) || 0) + 1)
+    const names = duplicateClientNames.get(key) || []
+    names.push(client.nombreComercial || client.razonSocial || clientDoc.id)
+    duplicateClientNames.set(key, names)
+  }
+
+  const counts = { total: clients.length, normalizedNits: 0, linked: 0, alreadyLinked: 0, ambiguous: 0, duplicateSisfumi: 0, notFound: 0, invalidNit: 0, inactive: 0 }
+  const changes = []
+  const details = []
+  for (const clientDoc of clients) {
+    const client = clientDoc.data()
+    const rawNit = client.nit || client.numeroIdentificacion || ''
+    const parsed = parseSiigoNit(rawNit, client.checkDigit)
+    const hasNit = parsed.identification.length >= 3
+    const shouldNormalize = /^\d[\d.]*-\d$/.test(String(rawNit).trim().replace(/\s/g, '')) && Boolean(parsed.checkDigit)
+    if (shouldNormalize) counts.normalizedNits++
+    if (!hasNit) {
+      counts.invalidNit++
+      continue
+    }
+    if (client.estado === 'Inactivo') {
+      counts.inactive++
+      if (shouldNormalize) changes.push({ ref: clientDoc.ref, data: { nit: parsed.identification, checkDigit: parsed.checkDigit } })
+      continue
+    }
+    if (client.siigo?.customerId || client.siigo?.identification) {
+      counts.alreadyLinked++
+      if (shouldNormalize) changes.push({ ref: clientDoc.ref, data: { nit: parsed.identification, checkDigit: parsed.checkDigit } })
+      continue
+    }
+    if ((clientNitCounts.get(parsed.identification) || 0) > 1) {
+      counts.duplicateSisfumi++
+      if (shouldNormalize) changes.push({ ref: clientDoc.ref, data: { nit: parsed.identification, checkDigit: parsed.checkDigit } })
+      if (details.length < 200) details.push({ clientId: clientDoc.id, clientName: client.nombreComercial || client.razonSocial || 'Sin nombre', nit: parsed.identification, checkDigit: parsed.checkDigit, status: 'duplicateSisfumi', branchOffices: [], duplicateClientNames: duplicateClientNames.get(parsed.identification) || [] })
+      continue
+    }
+    const possible = customersByNit.get(parsed.identification) || []
+    const exact = parsed.checkDigit
+      ? possible.filter((customer) => String(customer.check_digit || '') === parsed.checkDigit)
+      : possible
+    const manuallySelected = exact.find((customer) => customer.id === resolutions[clientDoc.id])
+    let status = 'notFound'
+    if (exact.length === 1 || manuallySelected) {
+      status = manuallySelected ? 'manualMatch' : 'uniqueMatch'
+      counts.linked++
+      const siigoCustomer = manuallySelected || exact[0]
+      changes.push({
+        ref: clientDoc.ref,
+        data: {
+          nit: parsed.identification,
+          ...(parsed.checkDigit ? { checkDigit: parsed.checkDigit } : {}),
+          siigo: {
+            customerId: siigoCustomer.id,
+            identification: normalizeNit(siigoCustomer.identification),
+            checkDigit: String(siigoCustomer.check_digit || ''),
+            branchOffice: Number(siigoCustomer.branch_office || 0),
+            linkedAt: admin.firestore.FieldValue.serverTimestamp(),
+            linkedBy: uid,
+          },
+        },
+      })
+    } else if (exact.length > 1) {
+      status = 'ambiguous'
+      counts.ambiguous++
+      if (shouldNormalize) changes.push({ ref: clientDoc.ref, data: { nit: parsed.identification, checkDigit: parsed.checkDigit } })
+    } else {
+      counts.notFound++
+      if (shouldNormalize) changes.push({ ref: clientDoc.ref, data: { nit: parsed.identification, checkDigit: parsed.checkDigit } })
+    }
+    if (details.length < 200) {
+      details.push({
+        clientId: clientDoc.id,
+        clientName: client.nombreComercial || client.razonSocial || 'Sin nombre',
+        nit: parsed.identification,
+        checkDigit: parsed.checkDigit,
+        status,
+        branchOffices: exact.map((customer) => Number(customer.branch_office || 0)),
+        candidates: exact.map((customer) => ({
+          id: customer.id,
+          name: Array.isArray(customer.name) ? customer.name.join(' ') : String(customer.name || ''),
+          commercialName: String(customer.commercial_name || ''),
+          branchOffice: Number(customer.branch_office || 0),
+        })),
+        duplicateClientNames: [],
+      })
+    }
+  }
+
+  if (apply) {
+    for (let offset = 0; offset < changes.length; offset += 450) {
+      const batch = db.batch()
+      for (const change of changes.slice(offset, offset + 450)) {
+        batch.set(change.ref, { ...change.data, updatedAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true })
+      }
+      await batch.commit()
+    }
+    await db.collection('siigo_bulk_link_logs').add({
+      ...counts,
+      appliedAt: admin.firestore.FieldValue.serverTimestamp(),
+      appliedBy: uid,
+    })
+  }
+  return { applied: apply, counts, details, previewLimit: 200 }
+}
+
+exports.previewSiigoBulkLink = onCall({ cors: callableCorsOrigins, invoker: 'public', secrets: [siigoUsername, siigoAccessKey], timeoutSeconds: 300, memory: '512MiB' }, async (request) => {
+  ensureSiigoRole(request)
+  return runSiigoBulkLink({ apply: false, uid: request.auth.uid })
+})
+
+exports.applySiigoBulkLink = onCall({ cors: callableCorsOrigins, invoker: 'public', secrets: [siigoUsername, siigoAccessKey], timeoutSeconds: 300, memory: '512MiB' }, async (request) => {
+  ensureSiigoRole(request)
+  if (request.data?.confirm !== true) throw new HttpsError('failed-precondition', 'Confirma la ejecución del vínculo masivo.')
+  const resolutions = request.data?.resolutions && typeof request.data.resolutions === 'object' ? request.data.resolutions : {}
+  return runSiigoBulkLink({ apply: true, uid: request.auth.uid, resolutions })
 })
 
 exports.getSiigoInvoices = onCall({ cors: callableCorsOrigins, invoker: 'public', secrets: [siigoUsername, siigoAccessKey] }, async (request) => {

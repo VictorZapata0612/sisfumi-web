@@ -9,6 +9,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { httpsCallable } from 'firebase/functions'
 import { functions } from '@/firebase/config'
 import { useSettingsStore } from '@/stores/settings'
+import { formatColombianNit } from '@/utils/colombianNit'
 
 const authStore = useAuthStore()
 const clientsStore = useClientsStore()
@@ -61,6 +62,7 @@ const profileSections = [
 const profileSection = ref<(typeof profileSections)[number]['id']>('summary')
 const profileBody = ref<HTMLElement>()
 const canUseSiigo = computed(() => ['Administrador', 'Jefe', 'Coordinador Nacional'].includes(authStore.userRole || ''))
+const formatClientNit = (client: Client) => formatColombianNit(client.nit || client.numeroIdentificacion || '', client.checkDigit || '')
 const siigoMatches = ref<import('@/stores/settings').SiigoCustomerMatch[]>([])
 const selectedSiigoMatchId = ref('')
 const siigoSearchBusy = ref(false)
@@ -113,7 +115,7 @@ async function searchSiigoMatch() {
   siigoSearchBusy.value = true
   siigoError.value = ''
   try {
-    siigoMatches.value = await useSettingsStore().searchSiigoCustomers(profile.value.client.nit || profile.value.client.numeroIdentificacion || '')
+    siigoMatches.value = await useSettingsStore().searchSiigoCustomers(formatClientNit(profile.value.client))
     selectedSiigoMatchId.value = siigoMatches.value[0]?.id || ''
     if (!siigoMatches.value.length) siigoError.value = 'No se encontraron terceros activos con ese NIT en Siigo.'
   } catch (error) {
@@ -130,8 +132,8 @@ async function linkSiigoMatch() {
   siigoLinkBusy.value = true
   siigoError.value = ''
   try {
-    await httpsCallable(functions, 'linkSiigoCustomer')({ clientId: client.id, siigoCustomerId: selected.id, identification: selected.identification, branchOffice: selected.branchOffice })
-    client.siigo = { customerId: selected.id, identification: selected.identification, branchOffice: selected.branchOffice }
+    await httpsCallable(functions, 'linkSiigoCustomer')({ clientId: client.id, siigoCustomerId: selected.id, identification: selected.identification, checkDigit: selected.checkDigit, branchOffice: selected.branchOffice })
+    client.siigo = { customerId: selected.id, identification: selected.identification, checkDigit: selected.checkDigit, branchOffice: selected.branchOffice }
     siigoMatches.value = []
     await loadSiigoInvoices()
   } catch (error) {
@@ -209,7 +211,7 @@ const normalizeSearchText = (value: string) =>
 
 const matchesSearch = (client: Client, term: string) => {
   const normalizedTerm = normalizeSearchText(term)
-  return [client.nombreComercial, client.razonSocial, client.nit, client.numeroIdentificacion, client.ciudad, client.zona, ...((client.sucursales ?? []).map((branch) => branch.nombre))]
+  return [client.nombreComercial, client.razonSocial, formatClientNit(client), client.nit, client.numeroIdentificacion, client.ciudad, client.zona, ...((client.sucursales ?? []).map((branch) => branch.nombre))]
     .filter(Boolean)
     .some((value) => normalizeSearchText(String(value)).includes(normalizedTerm))
 }
@@ -469,7 +471,7 @@ function handleSearch() {
                   <p v-if="client.razonSocial && client.razonSocial !== client.nombreComercial" class="client-muted text-xs">{{ client.razonSocial }}</p>
                   <p class="client-muted text-xs" :title="client.id">ID {{ client.id.slice(0, 8) }}</p>
                 </td>
-                <td>{{ client.nit || client.numeroIdentificacion || '—' }}</td>
+                <td>{{ formatClientNit(client) || '—' }}</td>
                 <td>
                   <p>{{ client.contactoPrincipal?.nombre || '—' }}</p>
                   <p v-if="client.contactoPrincipal?.celular || client.contactoPrincipal?.email" class="client-muted break-all text-xs">
@@ -497,7 +499,7 @@ function handleSearch() {
             <button type="button" class="flex w-full items-start justify-between gap-3 p-4 text-left" @click="viewClientProfile(client.id)">
               <span class="min-w-0">
                 <strong class="block break-words">{{ client.nombreComercial || client.razonSocial || 'Sin nombre' }}</strong>
-                <span class="client-muted text-xs">{{ [client.nit || client.numeroIdentificacion, client.ciudad].filter(Boolean).join(' · ') }}</span>
+                <span class="client-muted text-xs">{{ [formatClientNit(client), client.ciudad].filter(Boolean).join(' · ') }}</span>
               </span>
               <span class="client-status" :data-active="client.estado === 'Activo'">{{ client.estado || 'Sin estado' }}</span>
             </button>
@@ -560,7 +562,7 @@ function handleSearch() {
                   <dl class="space-y-2 p-4 text-sm">
                     <div v-for="[label, value] in [
                       ['Razón social', profile.client.razonSocial],
-                      ['Documento', profile.client.nit || profile.client.numeroIdentificacion],
+                      ['Documento', formatClientNit(profile.client)],
                       ['Tipo de cliente', profile.client.tipo],
                       ['Zona', profile.client.zona],
                       ['Registro', formatRegistration(profile.client.createdAt)],
@@ -614,7 +616,7 @@ function handleSearch() {
               <div class="profile-card p-4">
                 <div class="flex flex-wrap items-start justify-between gap-3">
                   <div><h3 class="profile-card-title !border-0 !p-0"><i class="fas fa-link client-accent" aria-hidden="true"></i> Vínculo de Siigo</h3>
-                    <p class="client-muted mt-2 text-sm">NIT SisFumi: {{ profile.client.nit || profile.client.numeroIdentificacion || 'Sin NIT' }}</p>
+                    <p class="client-muted mt-2 text-sm">NIT SisFumi: {{ formatClientNit(profile.client) || 'Sin NIT' }}</p>
                     <p v-if="profile.client.siigo" class="mt-1 text-sm font-semibold">Vinculado · sucursal {{ profile.client.siigo.branchOffice }}</p>
                   </div>
                   <button type="button" class="client-button client-primary" :disabled="siigoSearchBusy || !(profile.client.nit || profile.client.numeroIdentificacion)" @click="searchSiigoMatch">

@@ -7,6 +7,7 @@ import ExcelJS from 'exceljs'
 import { saveAs } from 'file-saver'
 import * as XLSX from 'xlsx' // Se mantiene para la lectura/importación
 import { validateRow } from '@/utils/clientValidators'
+import { formatColombianNit, parseColombianNit } from '@/utils/colombianNit'
 
 // Importamos los catálogos estáticos
 import {
@@ -98,7 +99,8 @@ const mapRowToClient = (row: any[]) => {
   return {
     nombreComercial: String(row[0]).trim(), // 0
     razonSocial: row[1] ? String(row[1]).trim() : '', // 1
-    nit: String(row[2]).trim(), // 2
+    nit: parseColombianNit(row[2]).identification, // 2
+    checkDigit: parseColombianNit(row[2]).checkDigit,
     zona: row[3] ? String(row[3]).trim() : 'Sin Zona', // 3
     departamento: row[4] ? String(row[4]).trim() : '', // 4
     ciudad: row[5] ? String(row[5]).trim() : '', // 5
@@ -405,7 +407,7 @@ const analyzeFile = async () => {
         const clients = (result.data as any).clients || []
         clients.forEach((c: any) => {
           const val = c.nit || c.numeroIdentificacion
-          if (val) existingNits.add(String(val).trim())
+          if (val) existingNits.add(parseColombianNit(val, c.checkDigit).identification)
         })
       } catch (error: any) {
         console.error('Error al cargar clientes para validación:', error)
@@ -439,7 +441,7 @@ const analyzeFile = async () => {
           }
 
           if (existingNits.has(clientData.nit)) {
-            preview.invalidRows.push({ row: index + 2, errors: [`El NIT ${clientData.nit} ya existe.`] })
+            preview.invalidRows.push({ row: index + 2, errors: [`El NIT ${formatColombianNit(clientData.nit, clientData.checkDigit)} ya existe.`] })
             continue
           }
 
@@ -539,7 +541,7 @@ const exportClients = async () => {
       return [
         c.nombreComercial || '',
         c.razonSocial || '',
-        c.nit || c.numeroIdentificacion || '',
+        formatColombianNit(c.nit || c.numeroIdentificacion || '', c.checkDigit || ''),
         c.zona || '',
         c.departamento || '',
         c.ciudad || '',
