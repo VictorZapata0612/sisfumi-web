@@ -27,8 +27,11 @@ export interface SiigoPortfolioSummary {
   topOverdueClients: SiigoPortfolioClient[]
   updatedAt: string
   cached: boolean
+  complete: boolean
+  nextOffset: number
   partial: boolean
   truncatedCustomers: number
+  multiPageCustomers: number
   failedCustomers: number
 }
 
@@ -57,8 +60,13 @@ export const useSiigoStore = defineStore('siigo', () => {
     const request = (async () => {
       try {
         const call = httpsCallable<{ zone?: string; forceRefresh?: boolean }, SiigoPortfolioSummary>(functions, 'getSiigoPortfolioSummary')
-        const result = await call({ zone: zone || undefined, forceRefresh: options.forceRefresh })
-        portfolio.value = result.data
+        let refresh = options.forceRefresh
+        let result: Awaited<ReturnType<typeof call>>
+        do {
+          result = await call({ zone: zone || undefined, forceRefresh: refresh })
+          portfolio.value = result.data
+          refresh = false
+        } while (!result.data.complete)
         portfolioScope = scope
         portfolioLoadedAt = Date.now()
       } catch (error) {

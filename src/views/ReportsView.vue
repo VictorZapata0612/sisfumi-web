@@ -365,10 +365,11 @@ async function exportReport(format: 'pdf' | 'xlsx') {
           <p v-if="siigoStore.portfolioError" class="m-4 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-sm" role="alert">{{ siigoStore.portfolioError }}</p>
           <div v-else-if="siigoStore.portfolioLoading && !siigoStore.portfolio" class="muted p-8 text-center text-sm" role="status"><i class="fas fa-spinner fa-spin mr-2" aria-hidden="true"></i>Consultando cartera en Siigo…</div>
           <template v-else-if="siigoStore.portfolio">
+            <p v-if="siigoStore.portfolioLoading" class="muted border-b border-[var(--shell-border)] px-4 py-2 text-xs" role="status"><i class="fas fa-spinner fa-spin mr-1" aria-hidden="true"></i>Actualizando cartera: {{ siigoStore.portfolio.processedCustomers }} de {{ siigoStore.portfolio.linkedCustomers }} vinculaciones…</p>
             <div class="grid gap-px bg-[var(--shell-border)] sm:grid-cols-2 xl:grid-cols-4">
               <article class="portfolio-stat"><p class="muted text-xs">Saldo pendiente conocido</p><p class="mt-1 text-2xl font-extrabold tabular-nums">{{ money.format(siigoStore.portfolio.totalOpenBalance) }}</p><p class="muted text-xs">{{ number.format(siigoStore.portfolio.openInvoiceCount) }} facturas abiertas</p></article>
               <article class="portfolio-stat"><p class="muted text-xs">Saldo vencido</p><p class="mt-1 text-2xl font-extrabold tabular-nums text-red-700 dark:text-red-300">{{ money.format(siigoStore.portfolio.totalOverdueBalance) }}</p><p class="muted text-xs">{{ number.format(siigoStore.portfolio.overdueInvoiceCount) }} facturas vencidas</p></article>
-              <article class="portfolio-stat"><p class="muted text-xs">Clientes con saldo vencido</p><p class="mt-1 text-2xl font-extrabold tabular-nums">{{ number.format(siigoStore.portfolio.clientsWithOverdueBalance) }}</p><p class="muted text-xs">{{ siigoStore.portfolio.processedCustomers }} de {{ siigoStore.portfolio.linkedCustomers }} clientes consultados</p></article>
+              <article class="portfolio-stat"><p class="muted text-xs">Clientes con saldo vencido</p><p class="mt-1 text-2xl font-extrabold tabular-nums">{{ number.format(siigoStore.portfolio.clientsWithOverdueBalance) }}</p><p class="muted text-xs">{{ siigoStore.portfolio.processedCustomers }} de {{ siigoStore.portfolio.linkedCustomers }} vinculaciones consultadas</p></article>
               <article class="portfolio-stat"><p class="muted text-xs">Facturas pagadas</p><p class="mt-1 text-2xl font-extrabold tabular-nums">{{ number.format(siigoStore.portfolio.paidInvoiceCount) }}</p><p class="muted text-xs">{{ number.format(siigoStore.portfolio.unknownBalanceInvoiceCount) }} sin saldo informado</p></article>
             </div>
             <section class="p-4 sm:p-5">
@@ -378,7 +379,8 @@ async function exportReport(format: 'pdf' | 'xlsx') {
                   <tr v-if="!siigoStore.portfolio.topOverdueClients.length"><td colspan="5" class="muted text-center">No se encontraron facturas vencidas en los clientes consultados.</td></tr></tbody>
               </table></div>
             </section>
-            <p v-if="siigoStore.portfolio.partial" class="border-t border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-900 dark:text-amber-100" role="status">Consulta parcial: {{ siigoStore.portfolio.failedCustomers }} clientes no respondieron, {{ siigoStore.portfolio.truncatedCustomers }} superan 100 facturas y el servicio procesa hasta 90 vinculaciones por actualización.</p>
+            <p v-if="siigoStore.portfolio.multiPageCustomers" class="border-t border-[var(--shell-border)] px-4 py-2 text-xs muted" role="status">Se incluyeron todas las facturas; {{ siigoStore.portfolio.multiPageCustomers }} vinculaciones requirieron varias páginas de Siigo.</p>
+            <p v-if="siigoStore.portfolio.partial && siigoStore.portfolio.complete" class="border-t border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-900 dark:text-amber-100" role="status">Consulta incompleta: {{ siigoStore.portfolio.failedCustomers }} vinculaciones no respondieron. Pulsa Actualizar para reintentar.</p>
             <p class="muted border-t border-[var(--shell-border)] px-4 py-3 text-xs">Siigo es la fuente del saldo y del estado de pago. La consulta no emite ni modifica facturas.</p>
           </template>
           <p v-else class="muted p-6 text-sm">Genera o actualiza el reporte para consultar la cartera.</p>

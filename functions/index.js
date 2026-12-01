@@ -891,141 +891,168 @@ exports.getSiigoInvoices = onCall({ cors: callableCorsOrigins, invoker: 'public'
   return { linked: true, invoices: (data.results || []).map((invoice) => ({ id: invoice.id, name: invoice.name || `${invoice.prefix || ''}-${invoice.number || ''}`, date: invoice.date || '', total: invoice.total ?? invoice.total_value ?? 0, balance: invoice.balance ?? null, annulled: invoice.annulled === true, dueDates: Array.isArray(invoice.payments) ? invoice.payments.map((payment) => payment.due_date).filter((date) => typeof date === 'string') : [], items: Array.isArray(invoice.items) ? invoice.items.map((item) => ({ code: String(item.code || ''), description: String(item.description || ''), quantity: Number(item.quantity || 0), total: Number(item.total || 0) })) : [], customerBranchOffice: invoice.customer?.branch_office ?? link.branchOffice })) }
 })
 
+function toPublicSiigoPortfolioSummary(summary, cached = false) {
+  const {
+    allOverdueClients, nextPages, doneCustomers, multiPageCustomerIndexes,
+    nextAllowedAt, ...publicSummary
+  } = summary
+  return { ...publicSummary, cached }
+}
+
 exports.getSiigoPortfolioSummary = onCall({ cors: callableCorsOrigins, invoker: 'public', secrets: [siigoUsername, siigoAccessKey], timeoutSeconds: 180, memory: '512MiB' }, async (request) => {
   assertRole(request, FINANCIAL_ROLES)
   const requestedZone = String(request.data?.zone || '').trim()
   if (requestedZone.length > 100) throw new HttpsError('invalid-argument', 'La zona seleccionada no es válida.')
   const cacheKey = requestedZone ? Buffer.from(requestedZone).toString('base64url') : 'all'
-  const cacheRef = db.collection('siigo_portfolio_cache').doc(cacheKey)
+  // Nueva versión para reemplazar la caché sin paginación de facturas.
+  const cacheRef = db.collection('siigo_portfolio_cache').doc(`v6_${cacheKey}`)
   const forceRefresh = request.data?.forceRefresh === true
+  let cachedRecord = null
+  let cachedSummary = null
   if (!forceRefresh) {
     const cached = await cacheRef.get()
     const fetchedAt = cached.data()?.fetchedAt?.toDate?.()?.getTime?.() || 0
-    if (cached.exists && Date.now() - fetchedAt < 15 * 60 * 1000) {
-      return { ...cached.data().summary, cached: true }
+    cachedRecord = cached.data() || null
+    cachedSummary = cached.data()?.summary || null
+    if (cached.exists && cachedSummary?.complete && Date.now() - fetchedAt < 15 * 60 * 1000) {
+      return toPublicSiigoPortfolioSummary(cachedSummary, true)
     }
   }
 
-  const clients = []
-  let cursor = null
-  while (true) {
-    let query = db.collection('clientes').orderBy(admin.firestore.FieldPath.documentId()).limit(400)
-    if (cursor) query = query.startAfter(cursor)
-    const page = await query.get()
-    clients.push(...page.docs)
-    if (page.size < 400) break
-    cursor = page.docs[page.docs.length - 1]
-  }
-  const uniqueLinks = new Map()
-  for (const clientDoc of clients) {
-    const client = clientDoc.data()
-    const link = client.siigo
-    if (!link?.identification) continue
-    const branchZones = Array.isArray(client.zonasDeSucursales) ? client.zonasDeSucursales : []
-    if (requestedZone && client.zona !== requestedZone && !branchZones.includes(requestedZone)) continue
-    const identification = normalizeNit(link.identification)
-    const branchOffice = Number(link.branchOffice || 0)
-    const key = `${identification}:${branchOffice}`
-    const existing = uniqueLinks.get(key)
-    if (existing) {
-      if (!existing.clientNames.includes(client.nombreComercial || client.razonSocial || 'Sin nombre')) {
-        existing.clientNames.push(client.nombreComercial || client.razonSocial || 'Sin nombre')
-      }
-      continue
+  let customers = !forceRefresh && Array.isArray(cachedRecord?.customers) ? cachedRecord.customers : null
+  if (!customers) {
+    const clientDocs = []
+    let cursor = null
+    while (true) {
+      let query = db.collection('clientes').orderBy(admin.firestore.FieldPath.documentId()).limit(400)
+      if (cursor) query = query.startAfter(cursor)
+      const page = await query.get()
+      clientDocs.push(...page.docs)
+      if (page.size < 400) break
+      cursor = page.docs[page.docs.length - 1]
     }
-    uniqueLinks.set(key, {
-      identification,
-      branchOffice,
-      clientName: client.nombreComercial || client.razonSocial || 'Sin nombre',
-      clientNames: [client.nombreComercial || client.razonSocial || 'Sin nombre'],
-    })
-  }
-
-  const customers = [...uniqueLinks.values()]
-  const customerLimit = 90
-  const customersToQuery = customers.slice(0, customerLimit)
-  const summary = {
-    zone: requestedZone || 'Todos',
-    linkedCustomers: customers.length,
-    processedCustomers: customersToQuery.length,
-    invoiceCount: 0,
-    openInvoiceCount: 0,
-    overdueInvoiceCount: 0,
-    paidInvoiceCount: 0,
-    unknownBalanceInvoiceCount: 0,
-    totalOpenBalance: 0,
-    totalOverdueBalance: 0,
-    clientsWithOverdueBalance: 0,
-    topOverdueClients: [],
-    updatedAt: new Date().toISOString(),
-    cached: false,
-    partial: customers.length > customerLimit,
-    truncatedCustomers: 0,
-    failedCustomers: 0,
-  }
-  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date())
-  const overdueByClient = new Map()
-  for (let offset = 0; offset < customersToQuery.length; offset += 6) {
-    const chunk = customersToQuery.slice(offset, offset + 6)
-    const responses = await Promise.allSettled(chunk.map(async (customer) => {
-      const params = new URLSearchParams({ customer_identification: customer.identification, customer_branch_office: String(customer.branchOffice), page: '1', page_size: '100' })
-      const response = await siigoRequest(`/invoices?${params}`)
-      const data = await response.json()
-      const invoices = Array.isArray(data.results) ? data.results : []
-      return { customer, invoices, hasMore: invoices.length === 100 }
-    }))
-    for (const result of responses) {
-      if (result.status !== 'fulfilled') {
-        summary.failedCustomers++
-        summary.partial = true
+    const uniqueLinks = new Map()
+    for (const clientDoc of clientDocs) {
+      const client = clientDoc.data()
+      const link = client.siigo
+      if (!link?.identification) continue
+      const branchZones = Array.isArray(client.zonasDeSucursales) ? client.zonasDeSucursales : []
+      if (requestedZone && client.zona !== requestedZone && !branchZones.includes(requestedZone)) continue
+      const identification = normalizeNit(link.identification)
+      const branchOffice = Number(link.branchOffice || 0)
+      const key = `${identification}:${branchOffice}`
+      const existing = uniqueLinks.get(key)
+      if (existing) {
+        if (!existing.clientNames.includes(client.nombreComercial || client.razonSocial || 'Sin nombre')) {
+          existing.clientNames.push(client.nombreComercial || client.razonSocial || 'Sin nombre')
+        }
         continue
       }
-      const { customer, invoices, hasMore } = result.value
-      if (hasMore) {
-        summary.truncatedCustomers++
-        summary.partial = true
+      uniqueLinks.set(key, {
+        identification,
+        branchOffice,
+        clientName: client.nombreComercial || client.razonSocial || 'Sin nombre',
+        clientNames: [client.nombreComercial || client.razonSocial || 'Sin nombre'],
+      })
+    }
+    customers = [...uniqueLinks.values()]
+  }
+
+  const batchSize = 6
+  const continuing = !forceRefresh && cachedSummary?.zone === (requestedZone || 'Todos') && !cachedSummary.complete
+  const summary = continuing && cachedSummary
+    ? { ...cachedSummary, topOverdueClients: [...(cachedSummary.topOverdueClients || [])], allOverdueClients: [...(cachedSummary.allOverdueClients || [])], nextPages: [...(cachedSummary.nextPages || [])], doneCustomers: [...(cachedSummary.doneCustomers || [])], multiPageCustomerIndexes: [...(cachedSummary.multiPageCustomerIndexes || [])] }
+    : {
+      zone: requestedZone || 'Todos', linkedCustomers: customers.length, processedCustomers: 0,
+      invoiceCount: 0, openInvoiceCount: 0, overdueInvoiceCount: 0, paidInvoiceCount: 0,
+      unknownBalanceInvoiceCount: 0, totalOpenBalance: 0, totalOverdueBalance: 0,
+      clientsWithOverdueBalance: 0, topOverdueClients: [], allOverdueClients: [],
+      updatedAt: new Date().toISOString(), cached: false, partial: false, complete: false,
+      nextOffset: 0, truncatedCustomers: 0, multiPageCustomers: 0,
+      failedCustomers: 0, nextAllowedAt: 0,
+      nextPages: Array(customers.length).fill(1), doneCustomers: Array(customers.length).fill(false),
+      multiPageCustomerIndexes: [],
+    }
+  summary.linkedCustomers = customers.length
+  if (summary.doneCustomers.length !== customers.length) summary.doneCustomers = Array(customers.length).fill(false)
+  if (summary.nextPages.length !== customers.length) summary.nextPages = Array(customers.length).fill(1)
+  if (Number(summary.nextAllowedAt) > Date.now()) {
+    await new Promise((resolve) => setTimeout(resolve, Number(summary.nextAllowedAt) - Date.now()))
+  }
+
+  const work = summary.doneCustomers
+    .map((done, index) => done ? null : { customer: customers[index], index, page: Number(summary.nextPages[index]) || 1 })
+    .filter(Boolean)
+    .slice(0, batchSize)
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date())
+  const responses = await Promise.allSettled(work.map(async (item) => {
+    const params = new URLSearchParams({ customer_identification: item.customer.identification, customer_branch_office: String(item.customer.branchOffice), page: String(item.page), page_size: '100' })
+    const response = await siigoRequest(`/invoices?${params}`)
+    const data = await response.json()
+    return {
+      ...item,
+      invoices: Array.isArray(data.results) ? data.results : [],
+      totalResults: Number.isFinite(Number(data.pagination?.total_results)) ? Number(data.pagination.total_results) : null,
+    }
+  }))
+  const allOverdueClients = new Map((summary.allOverdueClients || []).map((client) => [`${client.identification}:${client.branchOffice}`, client]))
+  for (let index = 0; index < responses.length; index++) {
+    const result = responses[index]
+    const item = work[index]
+    if (result.status !== 'fulfilled') {
+      summary.failedCustomers++
+      summary.doneCustomers[item.index] = true
+      continue
+    }
+    const { invoices, totalResults } = result.value
+    const hasMorePages = totalResults === null ? invoices.length === 100 : item.page * 100 < totalResults
+    if (item.page > 1 || hasMorePages) summary.multiPageCustomerIndexes.push(item.index)
+    for (const invoice of invoices) {
+      if (invoice.annulled === true) continue
+      summary.invoiceCount++
+      const balance = invoice.balance == null ? null : Number(invoice.balance)
+      if (balance == null || !Number.isFinite(balance)) {
+        summary.unknownBalanceInvoiceCount++
+        continue
       }
-      let clientOpenBalance = 0
-      let clientOverdueBalance = 0
-      for (const invoice of invoices) {
-        if (invoice.annulled === true) continue
-        summary.invoiceCount++
-        const balance = invoice.balance == null ? null : Number(invoice.balance)
-        if (balance == null || !Number.isFinite(balance)) {
-          summary.unknownBalanceInvoiceCount++
-          continue
-        }
-        if (balance <= 0) {
-          summary.paidInvoiceCount++
-          continue
-        }
-        summary.openInvoiceCount++
-        clientOpenBalance += balance
-        const isOverdue = Array.isArray(invoice.payments) && invoice.payments.some((payment) => typeof payment.due_date === 'string' && payment.due_date < today)
-        if (isOverdue) {
-          summary.overdueInvoiceCount++
-          clientOverdueBalance += balance
-        }
+      if (balance <= 0) {
+        summary.paidInvoiceCount++
+        continue
       }
-      summary.totalOpenBalance += clientOpenBalance
-      summary.totalOverdueBalance += clientOverdueBalance
-      if (clientOverdueBalance > 0) {
-        summary.clientsWithOverdueBalance++
-        overdueByClient.set(customer.identification + ':' + customer.branchOffice, {
-          clientName: customer.clientName,
-          clientNames: customer.clientNames,
-          identification: customer.identification,
-          branchOffice: customer.branchOffice,
-          openBalance: clientOpenBalance,
-          overdueBalance: clientOverdueBalance,
-        })
+      summary.openInvoiceCount++
+      summary.totalOpenBalance += balance
+      const isOverdue = Array.isArray(invoice.payments) && invoice.payments.some((payment) => typeof payment.due_date === 'string' && payment.due_date < today)
+      const key = `${item.customer.identification}:${item.customer.branchOffice}`
+      const previous = allOverdueClients.get(key)
+      if (previous) previous.openBalance += balance
+      else allOverdueClients.set(key, {
+        clientName: item.customer.clientName, clientNames: item.customer.clientNames,
+        identification: item.customer.identification, branchOffice: item.customer.branchOffice,
+        openBalance: balance, overdueBalance: 0,
+      })
+      if (isOverdue) {
+        summary.overdueInvoiceCount++
+        summary.totalOverdueBalance += balance
+        allOverdueClients.get(key).overdueBalance += balance
       }
     }
+    if (hasMorePages) summary.nextPages[item.index] = item.page + 1
+    else summary.doneCustomers[item.index] = true
   }
-  summary.topOverdueClients = [...overdueByClient.values()].sort((a, b) => b.overdueBalance - a.overdueBalance).slice(0, 10)
+
+  summary.allOverdueClients = [...allOverdueClients.values()]
+  summary.clientsWithOverdueBalance = summary.allOverdueClients.filter((client) => client.overdueBalance > 0).length
+  summary.multiPageCustomerIndexes = [...new Set(summary.multiPageCustomerIndexes)]
+  summary.multiPageCustomers = summary.multiPageCustomerIndexes.length
+  summary.processedCustomers = summary.doneCustomers.filter(Boolean).length
+  summary.nextOffset = summary.processedCustomers
+  summary.complete = summary.doneCustomers.every(Boolean)
+  summary.partial = !summary.complete || summary.failedCustomers > 0
+  summary.nextAllowedAt = summary.complete ? 0 : Date.now() + 4000
+  summary.topOverdueClients = summary.allOverdueClients.filter((client) => client.overdueBalance > 0).sort((a, b) => b.overdueBalance - a.overdueBalance).slice(0, 10)
   summary.updatedAt = new Date().toISOString()
-  await cacheRef.set({ summary, fetchedAt: admin.firestore.FieldValue.serverTimestamp() })
-  return summary
+  await cacheRef.set({ summary, customers, fetchedAt: admin.firestore.FieldValue.serverTimestamp() })
+  return toPublicSiigoPortfolioSummary(summary)
 })
 
 exports.getSiigoLinkableVisits = onCall({ cors: callableCorsOrigins, invoker: 'public' }, async (request) => {

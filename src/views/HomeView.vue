@@ -268,10 +268,11 @@ watch(
         </p>
         <div v-else-if="siigoStore.portfolioLoading && !siigoStore.portfolio" class="muted p-6 text-sm" role="status"><i class="fas fa-spinner fa-spin mr-2" aria-hidden="true"></i>Consultando facturas y saldos…</div>
         <template v-else-if="siigoStore.portfolio">
+          <p v-if="siigoStore.portfolioLoading" class="muted border-b border-[var(--shell-border)] px-4 py-2 text-xs" role="status"><i class="fas fa-spinner fa-spin mr-1" aria-hidden="true"></i>Actualizando cartera: {{ siigoStore.portfolio.processedCustomers }} de {{ siigoStore.portfolio.linkedCustomers }} vinculaciones…</p>
           <div class="grid gap-px bg-[var(--shell-border)] sm:grid-cols-2 xl:grid-cols-4">
             <article class="siigo-portfolio-stat"><p class="muted text-xs">Saldo pendiente</p><p class="mt-1 text-xl font-extrabold tabular-nums">{{ siigoMoney.format(siigoStore.portfolio.totalOpenBalance) }}</p><p class="muted text-xs">{{ siigoStore.portfolio.openInvoiceCount }} facturas abiertas</p></article>
             <article class="siigo-portfolio-stat"><p class="muted text-xs">Saldo vencido</p><p class="mt-1 text-xl font-extrabold tabular-nums text-red-700 dark:text-red-300">{{ siigoMoney.format(siigoStore.portfolio.totalOverdueBalance) }}</p><p class="muted text-xs">{{ siigoStore.portfolio.overdueInvoiceCount }} facturas vencidas</p></article>
-            <article class="siigo-portfolio-stat"><p class="muted text-xs">Clientes con vencido</p><p class="mt-1 text-xl font-extrabold tabular-nums">{{ siigoStore.portfolio.clientsWithOverdueBalance }}</p><p class="muted text-xs">{{ siigoStore.portfolio.processedCustomers }} de {{ siigoStore.portfolio.linkedCustomers }} clientes consultados</p></article>
+            <article class="siigo-portfolio-stat"><p class="muted text-xs">Clientes con vencido</p><p class="mt-1 text-xl font-extrabold tabular-nums">{{ siigoStore.portfolio.clientsWithOverdueBalance }}</p><p class="muted text-xs">{{ siigoStore.portfolio.processedCustomers }} de {{ siigoStore.portfolio.linkedCustomers }} vinculaciones consultadas</p></article>
             <article class="siigo-portfolio-stat"><p class="muted text-xs">Facturas pagadas</p><p class="mt-1 text-xl font-extrabold tabular-nums">{{ siigoStore.portfolio.paidInvoiceCount }}</p><p class="muted text-xs">{{ siigoStore.portfolio.invoiceCount }} facturas revisadas</p></article>
           </div>
           <div v-if="siigoStore.portfolio.topOverdueClients.length" class="grid gap-4 p-4 sm:p-5 lg:grid-cols-[1fr_auto] lg:items-start">
@@ -283,8 +284,11 @@ watch(
             <RouterLink v-if="canOpen('reportes')" :to="{ name: 'reportes', query: { tab: 'siigo-portfolio' } }" class="accent-link text-sm">Ver cartera en Reportes →</RouterLink>
           </div>
           <p v-else class="muted px-4 py-4 text-sm">No hay saldos vencidos en los clientes Siigo consultados.</p>
-          <p v-if="siigoStore.portfolio.partial" class="border-t border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-800 dark:text-amber-200" role="status">
-            Consulta parcial: {{ siigoStore.portfolio.failedCustomers }} clientes no respondieron, {{ siigoStore.portfolio.truncatedCustomers }} superan 100 facturas o hay más clientes vinculados que el límite de consulta por actualización.
+          <p v-if="siigoStore.portfolio.multiPageCustomers" class="border-t border-[var(--shell-border)] px-4 py-2 text-xs muted" role="status">
+            Se incluyeron todas las facturas; {{ siigoStore.portfolio.multiPageCustomers }} vinculaciones requirieron varias páginas de Siigo.
+          </p>
+          <p v-if="siigoStore.portfolio.partial && siigoStore.portfolio.complete" class="border-t border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-800 dark:text-amber-200" role="status">
+            Consulta incompleta: {{ siigoStore.portfolio.failedCustomers }} vinculaciones no respondieron. Pulsa Actualizar para reintentar.
           </p>
         </template>
         <p v-else class="muted p-5 text-sm">La cartera estará disponible al consultar Siigo.</p>
