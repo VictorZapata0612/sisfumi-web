@@ -123,13 +123,11 @@ async function generate() {
   const filters = { year: year.value, zone: zone.value }
   try {
     if (active.value === 'portfolio') {
-      await siigoStore.fetchPortfolio({ zone: zone.value === 'Todos' ? undefined : zone.value })
       generatedFor.value = filters
+      void siigoStore.fetchPortfolio({ zone: zone.value === 'Todos' ? undefined : zone.value })
       return
     }
-    const reportPromise = httpsCallable<typeof filters, Report>(functions, 'getAnnualBillingReport')(filters)
-    const portfolioPromise = siigoStore.fetchPortfolio({ zone: zone.value === 'Todos' ? undefined : zone.value })
-    const [result] = await Promise.all([reportPromise, portfolioPromise])
+    const result = await httpsCallable<typeof filters, Report>(functions, 'getAnnualBillingReport')(filters)
     report.value = result.data
     siigoInvoicePage.value = 1
     generatedFor.value = filters

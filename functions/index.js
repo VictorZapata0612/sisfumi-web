@@ -6912,6 +6912,7 @@ exports.getAnnualBillingReport = protectedCall('reportes', 'view',
         .collection('grupos_facturacion')
         .where('year', '==', year)
         .orderBy('month', 'asc')
+        .select('totalValue', 'month', 'clientId', 'clientName', 'zona', 'servicesCount')
       if (zoneToFilter) {
         invoicesQuery = invoicesQuery.where('zona', '==', zoneToFilter)
       }
@@ -6929,7 +6930,7 @@ exports.getAnnualBillingReport = protectedCall('reportes', 'view',
         const snap = await query.get()
         if (snap.empty) break
 
-        allInvoiceDocs = [...allInvoiceDocs, ...snap.docs]
+        allInvoiceDocs.push(...snap.docs)
         lastDoc = snap.docs[snap.docs.length - 1]
 
         if (snap.docs.length < PAGE_SIZE) break
@@ -6976,6 +6977,18 @@ exports.getAnnualBillingReport = protectedCall('reportes', 'view',
         .where('fecha_visita', '>=', start)
         .where('fecha_visita', '<', end)
         .orderBy('fecha_visita')
+        .select(
+          'fecha_visita',
+          'estado_visita',
+          'estado_facturacion',
+          'valor_servicio',
+          'id_cliente',
+          'nombre_cliente',
+          'siigoInvoice',
+          'tipo_visita',
+          'zona',
+          'fumigadores_asignados',
+        )
       if (zoneToFilter) visitsQuery = visitsQuery.where('zona', '==', zoneToFilter)
 
       const months = Array.from({ length: 12 }, () => ({ visits: 0, completed: 0, pendingBilling: 0 }))
