@@ -68,11 +68,43 @@ interface SiigoBulkResult {
   }[]
   previewLimit: number
 }
+interface SiigoBulkResumeState {
+  planId: string
+  resolutions: Record<string, string>
+  counts: SiigoBulkResult['counts']
+  previewLimit: number
+  expiresAt: number
+}
 const siigoBulkResult = ref<SiigoBulkResult | null>(null)
 const siigoBulkResolutions = ref<Record<string, string>>({})
+const siigoBulkResumeByUser = useStorage<Record<string, SiigoBulkResumeState>>('sisfumi-siigo-bulk-resume', {})
+const siigoBulkResume = computed(() => {
+  const uid = authStore.user?.uid
+  const resume = uid ? siigoBulkResumeByUser.value[uid] || null : null
+  return resume && resume.expiresAt > Date.now() ? resume : null
+})
 const hasSiigoBulkResolutions = computed(() => Object.values(siigoBulkResolutions.value).some(Boolean))
 const siigoBulkBusy = ref(false)
 const siigoBulkError = ref('')
+watch(siigoBulkResume, (resume) => {
+  if (resume) section.value = 'siigo'
+}, { immediate: true })
+
+function saveSiigoBulkResume(resume: SiigoBulkResumeState) {
+  const uid = authStore.user?.uid
+  if (!uid) return
+  siigoBulkResumeByUser.value = { ...siigoBulkResumeByUser.value, [uid]: resume }
+}
+
+function clearSiigoBulkResume(planId?: string) {
+  const uid = authStore.user?.uid
+  if (!uid) return
+  const current = siigoBulkResumeByUser.value[uid]
+  if (!current || (planId && current.planId !== planId)) return
+  const next = { ...siigoBulkResumeByUser.value }
+  delete next[uid]
+  siigoBulkResumeByUser.value = next
+}
 const accessActions = [
   { id: 'view', label: 'Ver' }, { id: 'create', label: 'Crear' }, { id: 'edit', label: 'Editar' },
   { id: 'delete', label: 'Eliminar' }, { id: 'export', label: 'Exportar' },
@@ -188,7 +220,7 @@ async function refreshSiigoStatus() {
 }
 
 async function previewSiigoBulkLink() {
-  if (siigoBulkBusy.value) return
+  if (siigoBulkBusy.value || siigoBulkResume.value) return
   siigoBulkBusy.value = true
   siigoBulkError.value = ''
   siigoBulkResult.value = null
@@ -205,13 +237,37 @@ async function previewSiigoBulkLink() {
 
 async function applySiigoBulkLink() {
   if (siigoBulkBusy.value || !siigoBulkResult.value || siigoBulkResult.value.applied) return
+  const preview = siigoBulkResult.value
+  const planId = preview.planId
+  if (!planId) {
+    siigoBulkError.value = 'La previsualización no contiene un identificador de plan válido. Vuelve a analizar los clientes.'
+    return
+  }
+  const resolutions = siigoBulkResolutions.value
+  saveSiigoBulkResume({ planId, resolutions, counts: preview.counts, previewLimit: preview.previewLimit, expiresAt: Date.now() + 24 * 60 * 60 * 1000 })
+  await executeSiigoBulkPlan(planId, resolutions, preview)
+}
+
+async function resumeSiigoBulkLink() {
+  const resume = siigoBulkResume.value
+  if (!resume || siigoBulkBusy.value) return
+  siigoBulkError.value = ''
+  saveSiigoBulkResume(resume)
+  await executeSiigoBulkPlan(resume.planId, resume.resolutions)
+}
+
+async function executeSiigoBulkPlan(planId: string, resolutions: Record<string, string>, preview?: SiigoBulkResult) {
   siigoBulkBusy.value = true
   siigoBulkError.value = ''
   try {
     const call = httpsCallable<{ confirm: boolean; planId?: string; resolutions: Record<string, string> }, SiigoBulkResult>(functions, 'applySiigoBulkLink')
-    const result = (await call({ confirm: true, planId: siigoBulkResult.value.planId, resolutions: siigoBulkResolutions.value })).data
-    siigoBulkResult.value = { ...siigoBulkResult.value, ...result, details: siigoBulkResult.value.details }
-    showToast({ title: 'Proceso masivo completado', message: `${siigoBulkResult.value.counts.normalizedNits} NIT normalizados · ${siigoBulkResult.value.counts.linked} vínculos creados.`, type: 'success' })
+    const result = (await call({ confirm: true, planId, resolutions })).data
+    const current = preview || siigoBulkResult.value
+    siigoBulkResult.value = current
+      ? { ...current, ...result, details: current.details }
+      : { ...result, planId, counts: result.counts, details: [], previewLimit: siigoBulkResume.value?.previewLimit || 0 }
+    clearSiigoBulkResume(planId)
+    showToast({ title: 'Proceso masivo completado', message: `${result.counts.normalizedNits} NIT normalizados · ${result.counts.linked} vínculos creados.`, type: 'success' })
   } catch (error) {
     siigoBulkError.value = error instanceof Error ? error.message : 'No se pudo completar la vinculación masiva.'
   } finally {
@@ -707,8 +763,18 @@ const exportLogsToExcel = () => {
             <h3 id="siigo-bulk-title" class="font-bold">Normalizar NIT y vincular clientes en lote</h3>
             <p class="settings-muted mt-1 text-sm">Separa el dígito de verificación (ej. 900410413-2 → NIT 900410413, dígito 2) y vincula automáticamente solo si existe una única coincidencia exacta de NIT, dígito y sucursal en Siigo. Las sucursales ambiguas quedan para revisión manual. La previsualización fija el plan por 24 horas; si la aplicación se interrumpe, vuelve a pulsar el botón para continuar los lotes pendientes.</p>
           </div>
+          <div v-if="siigoBulkResume" class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3" role="status">
+            <p class="text-sm">Hay un proceso masivo interrumpido. Puedes continuar el mismo plan sin repetir los lotes ya guardados.</p>
+            <div class="flex gap-2">
+              <button type="button" class="btn btn-primary" :disabled="siigoBulkBusy" @click="resumeSiigoBulkLink">
+                <i class="fas" :class="siigoBulkBusy ? 'fa-spinner fa-spin' : 'fa-rotate-right'" aria-hidden="true"></i>
+                {{ siigoBulkBusy ? 'Reanudando…' : 'Reanudar proceso' }}
+              </button>
+              <button type="button" class="btn btn-secondary" :disabled="siigoBulkBusy" @click="clearSiigoBulkResume()">Descartar referencia</button>
+            </div>
+          </div>
           <div class="flex flex-wrap gap-2">
-            <button type="button" class="btn btn-secondary" :disabled="siigoBulkBusy" @click="previewSiigoBulkLink">
+            <button type="button" class="btn btn-secondary" :disabled="siigoBulkBusy || !!siigoBulkResume" @click="previewSiigoBulkLink">
               <i class="fas" :class="siigoBulkBusy ? 'fa-spinner fa-spin' : 'fa-search'" aria-hidden="true"></i>
               {{ siigoBulkBusy ? 'Analizando clientes…' : 'Previsualizar cambios' }}
             </button>
@@ -719,6 +785,7 @@ const exportLogsToExcel = () => {
             <span v-if="siigoBulkResult?.applied" class="self-center text-sm font-semibold text-emerald-500" role="status">Proceso aplicado.</span>
           </div>
           <p v-if="siigoBulkError" class="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-300" role="alert">{{ siigoBulkError }}</p>
+          <p v-if="siigoBulkResult?.applied && !siigoBulkResult.details.length" class="settings-muted text-sm">El plan se reanudó desde el avance guardado en Firebase; sus lotes pendientes ya quedaron aplicados.</p>
           <template v-if="siigoBulkResult">
             <dl class="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
               <div class="rounded-lg bg-[var(--shell-input)] p-3"><dt class="settings-muted text-xs">Clientes revisados</dt><dd class="text-lg font-bold">{{ siigoBulkResult.counts.total }}</dd></div>
@@ -731,7 +798,7 @@ const exportLogsToExcel = () => {
               <div class="rounded-lg bg-[var(--shell-input)] p-3"><dt class="settings-muted text-xs">NIT inválido o ausente</dt><dd class="text-lg font-bold">{{ siigoBulkResult.counts.invalidNit }}</dd></div>
               <div class="rounded-lg bg-[var(--shell-input)] p-3"><dt class="settings-muted text-xs">Clientes inactivos</dt><dd class="text-lg font-bold">{{ siigoBulkResult.counts.inactive }}</dd></div>
             </dl>
-            <section class="rounded-lg border border-[var(--shell-border)] p-3">
+            <section v-if="siigoBulkResult.details.length" class="rounded-lg border border-[var(--shell-border)] p-3">
               <div class="mb-2"><h4 class="text-sm font-semibold">Revisar clientes y elegir sucursal Siigo</h4><p class="settings-muted mt-1 text-xs">La lista muestra hasta {{ siigoBulkResult.previewLimit }} clientes. En cada caso ambiguo, el selector aparece debajo del nombre.</p></div>
               <ul class="max-h-80 divide-y divide-[var(--shell-border)] overflow-y-auto text-xs">
                 <li v-for="item in siigoBulkResult.details" :key="item.clientId" class="flex flex-wrap justify-between gap-2 py-2">

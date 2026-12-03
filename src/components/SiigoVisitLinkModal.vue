@@ -17,6 +17,7 @@ interface SiigoInvoiceOption {
   items: SiigoInvoiceItem[]
   dueDates: string[]
   overdueBalance?: number | null
+  linkedBranches?: string[]
 }
 
 const props = defineProps<{ show: boolean; clients: Client[] }>()
@@ -43,15 +44,17 @@ const linkedClients = computed(() => props.clients.filter(client => client.siigo
 const selectedClient = computed(() => linkedClients.value.find(client => client.id === clientId.value))
 const selectedInvoice = computed(() => invoices.value.find(invoice => invoice.id === invoiceId.value))
 const selectedCount = computed(() => selectedVisitIds.value.length)
-const selectedBranchKey = computed(() => visits.value
+const selectedBranchKeys = computed(() => [...new Set(visits.value
   .filter(visit => selectedVisitIds.value.includes(visit.id))
   .map(visit => visit.branchKey || visit.branch)
   .filter(Boolean)
-  .sort()
-  .join('|'))
-const hasMultipleBranches = computed(() => new Set(selectedBranchKey.value.split('|').filter(Boolean)).size > 1)
+)].sort())
+const selectedBranchKey = computed(() => selectedBranchKeys.value.join('|'))
+const linkedBranchKeys = computed(() => selectedInvoice.value?.linkedBranches || [])
+const combinedBranchKeys = computed(() => [...new Set([...linkedBranchKeys.value, ...selectedBranchKeys.value])].sort())
+const needsMultiBranchConfirmation = computed(() => combinedBranchKeys.value.length > 1 && selectedBranchKeys.value.some(branch => !linkedBranchKeys.value.includes(branch)))
 
-watch(selectedBranchKey, () => { confirmMultipleBranches.value = false })
+watch([selectedBranchKey, invoiceId], () => { confirmMultipleBranches.value = false })
 
 function expectedProductCode(visit: SiigoLinkableVisit) {
   const services = selectedClient.value?.serviceSheet?.services || []
@@ -138,7 +141,7 @@ function close() {
 }
 
 async function saveLink() {
-  if (!clientId.value || !invoiceId.value || !selectedVisitIds.value.length || selectedCount.value > MAX_LINKED_VISITS || (hasMultipleBranches.value && !confirmMultipleBranches.value) || saving.value) return
+  if (!clientId.value || !invoiceId.value || !selectedVisitIds.value.length || selectedCount.value > MAX_LINKED_VISITS || (needsMultiBranchConfirmation.value && !confirmMultipleBranches.value) || saving.value) return
   saving.value = true
   error.value = ''
   try {
@@ -206,7 +209,9 @@ const currency = new Intl.NumberFormat('es-CO', { style: 'currency', currency: '
               <div><h3 class="font-bold">Visitas para asociar</h3><p class="text-xs text-[var(--shell-muted)]">{{ selectedCount }} seleccionadas · máximo {{ MAX_LINKED_VISITS }} por vínculo</p></div>
               <button type="button" class="siigo-link-button text-xs" :disabled="!visits.length" @click="selectUpToLimit">{{ selectedCount ? 'Quitar selección' : `Seleccionar hasta ${MAX_LINKED_VISITS}` }}</button>
             </div>
-            <p v-if="!visits.length" class="p-5 text-sm text-[var(--shell-muted)]">No hay visitas realizadas y disponibles para este cliente.</p>
+            <p v-if="!visits.length" class="p-5 text-sm text-[var(--shell-muted)]">
+              {{ visitsHasMore ? 'Esta página no contiene visitas elegibles. Carga la siguiente página para seguir buscando.' : 'No hay visitas realizadas y disponibles para este cliente.' }}
+            </p>
             <ul v-else class="divide-y divide-[var(--shell-border)]">
               <li v-for="visit in visits" :key="visit.id" class="grid gap-2 p-3 sm:grid-cols-[1fr_auto] sm:items-center">
                 <label class="flex min-w-0 items-start gap-3 text-sm">
@@ -232,9 +237,9 @@ const currency = new Intl.NumberFormat('es-CO', { style: 'currency', currency: '
             </div>
           </section>
 
-          <label v-if="hasMultipleBranches" class="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm" :class="saving ? 'opacity-60' : ''">
+          <label v-if="needsMultiBranchConfirmation" class="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm" :class="saving ? 'opacity-60' : ''">
             <input v-model="confirmMultipleBranches" type="checkbox" class="mt-1 accent-amber-600" :disabled="saving" />
-            <span>Confirmo que la factura existente de Siigo agrupa las visitas seleccionadas de {{ new Set(selectedBranchKey.split('|').filter(Boolean)).size }} sedes de este cliente. El servidor verificará el NIT, la sucursal Siigo y los códigos de producto facturables.</span>
+            <span>Confirmo que esta factura agrupa visitas de {{ combinedBranchKeys.length }} sedes de SisFumi ({{ combinedBranchKeys.join(', ') }}), incluidas las que ya estaban vinculadas. El servidor verificará el NIT, la sucursal Siigo y los códigos de producto facturables.</span>
           </label>
 
           <section v-if="selectedInvoice" class="grid gap-3 rounded-xl border border-[var(--shell-border)] bg-[var(--shell-input)] p-4 sm:grid-cols-[1fr_auto] sm:items-center">
@@ -258,7 +263,7 @@ const currency = new Intl.NumberFormat('es-CO', { style: 'currency', currency: '
 
       <footer class="flex flex-wrap justify-end gap-2 border-t border-[var(--shell-border)] p-4">
         <button type="button" class="siigo-link-button" :disabled="saving" @click="close">Cancelar</button>
-        <button type="submit" class="siigo-link-button primary" :disabled="saving || loading || !clientId || !invoiceId || !selectedCount || selectedCount > MAX_LINKED_VISITS || (hasMultipleBranches && !confirmMultipleBranches)">
+        <button type="submit" class="siigo-link-button primary" :disabled="saving || loading || !clientId || !invoiceId || !selectedCount || selectedCount > MAX_LINKED_VISITS || (needsMultiBranchConfirmation && !confirmMultipleBranches)">
           <i v-if="saving" class="fas fa-spinner fa-spin mr-1" aria-hidden="true"></i>
           {{ saving ? 'Validando y vinculando…' : selectedCount ? `Vincular ${selectedCount} visitas` : 'Vincular visitas' }}
         </button>
