@@ -53,7 +53,7 @@ const auth = useAuthStore()
 const year = ref(Number(new Intl.DateTimeFormat('en', { year: 'numeric', timeZone: 'America/Bogota' }).format(new Date())))
 const zone = ref(auth.userZone && auth.userRole !== 'admin' && auth.userRole !== 'superadmin' ? auth.userZone : 'Todos')
 const zoneOptions = computed(() => {
-  const zones = settings.businessData.businessZones
+  const zones = settings.businessData.businessZones ?? []
   return auth.userZone ? zones.filter((item) => item.name === auth.userZone) : zones
 })
 const canSeeAllZones = computed(() => !auth.userZone || auth.userRole === 'admin' || auth.userRole === 'superadmin')
@@ -375,7 +375,7 @@ async function exportReport(format: 'pdf' | 'xlsx') {
             <section class="p-4 sm:p-5">
               <div class="mb-3"><h3 class="font-bold">Clientes con mayor saldo vencido</h3><p class="muted mt-1 text-xs">Los datos de cartera son actuales; el filtro anual afecta solo la sección operativa.</p></div>
               <div class="overflow-x-auto"><table class="report-table w-full text-left text-sm"><thead><tr><th scope="col">Cliente</th><th scope="col">NIT</th><th scope="col">Sucursal Siigo</th><th scope="col">Saldo pendiente</th><th scope="col">Saldo vencido</th></tr></thead>
-                <tbody><tr v-for="client in siigoStore.portfolio.topOverdueClients" :key="client.identification + ':' + client.branchOffice"><td class="font-semibold">{{ client.clientName }}<span v-if="client.clientNames?.length > 1" class="muted block text-xs">{{ client.clientNames.join(' · ') }}</span></td><td>{{ client.identification }}</td><td>{{ client.branchOffice }}</td><td>{{ money.format(client.openBalance) }}</td><td class="font-bold text-red-700 dark:text-red-300">{{ money.format(client.overdueBalance) }}</td></tr>
+                <tbody><tr v-for="client in siigoStore.portfolio.topOverdueClients" :key="client.identification + ':' + client.branchOffice"><td class="font-semibold">{{ client.clientName }}<span v-if="(client.clientNames?.length ?? 0) > 1" class="muted block text-xs">{{ client.clientNames?.join(' · ') }}</span></td><td>{{ client.identification }}</td><td>{{ client.branchOffice }}</td><td>{{ money.format(client.openBalance) }}</td><td class="font-bold text-red-700 dark:text-red-300">{{ money.format(client.overdueBalance) }}</td></tr>
                   <tr v-if="!siigoStore.portfolio.topOverdueClients.length"><td colspan="5" class="muted text-center">No se encontraron facturas vencidas en los clientes consultados.</td></tr></tbody>
               </table></div>
             </section>

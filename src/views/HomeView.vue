@@ -278,7 +278,7 @@ watch(
           <div v-if="siigoStore.portfolio.topOverdueClients.length" class="grid gap-4 p-4 sm:p-5 lg:grid-cols-[1fr_auto] lg:items-start">
             <div><h3 class="text-sm font-bold">Mayores saldos vencidos</h3><ul class="mt-2 divide-y divide-[var(--shell-border)]">
               <li v-for="client in siigoStore.portfolio.topOverdueClients.slice(0, 5)" :key="client.identification + ':' + client.branchOffice" class="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
-            <span class="min-w-0"><strong>{{ client.clientName }}</strong><span v-if="client.clientNames?.length > 1" class="muted ml-1 text-xs">+{{ client.clientNames.length - 1 }} vinculados</span><span class="muted ml-2 text-xs">Sucursal {{ client.branchOffice }}</span></span><span class="font-bold tabular-nums text-red-700 dark:text-red-300">{{ siigoMoney.format(client.overdueBalance) }}</span>
+            <span class="min-w-0"><strong>{{ client.clientName }}</strong><span v-if="(client.clientNames?.length ?? 0) > 1" class="muted ml-1 text-xs">+{{ (client.clientNames?.length ?? 1) - 1 }} vinculados</span><span class="muted ml-2 text-xs">Sucursal {{ client.branchOffice }}</span></span><span class="font-bold tabular-nums text-red-700 dark:text-red-300">{{ siigoMoney.format(client.overdueBalance) }}</span>
               </li>
             </ul></div>
             <RouterLink v-if="canOpen('reportes')" :to="{ name: 'reportes', query: { tab: 'siigo-portfolio' } }" class="accent-link text-sm">Ver cartera en Reportes →</RouterLink>
