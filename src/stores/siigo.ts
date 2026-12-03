@@ -21,6 +21,7 @@ export interface SiigoPortfolioSummary {
   overdueInvoiceCount: number
   paidInvoiceCount: number
   unknownBalanceInvoiceCount: number
+  unknownOverdueInvoiceCount?: number
   totalOpenBalance: number
   totalOverdueBalance: number
   clientsWithOverdueBalance: number

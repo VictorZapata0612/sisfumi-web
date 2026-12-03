@@ -7,6 +7,7 @@ const icons: Record<SiigoPaymentStatus, string> = {
   Vencida: 'fa-triangle-exclamation',
   Pagada: 'fa-circle-check',
   Anulada: 'fa-ban',
+  'Por confirmar': 'fa-circle-question',
 }
 </script>
 

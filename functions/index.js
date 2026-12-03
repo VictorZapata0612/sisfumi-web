@@ -16,6 +16,7 @@
 // ==========================================
 
 const { onCall, HttpsError } = require('firebase-functions/v2/https')
+const { overdueBalance, matchesSiigoBranch, listInvoicePages } = require('./siigo-invoices')
 
 const {
   onDocumentWritten,
@@ -648,12 +649,23 @@ function parseSiigoNit(value, fallbackCheckDigit = '') {
   }
 }
 
-function ensureSiigoRole(request) {
+async function ensureSiigoAccess(request, ...checks) {
   assertRole(request, ['Administrador', 'Jefe', 'Coordinador Nacional'])
+  if (!checks.length) return
+  const restrictions = await getRestrictions(request)
+  for (const [module, action] of checks) ensureModuleAccess(restrictions, module, action)
+}
+
+function siigoToday() {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Bogota', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(new Date())
+  const date = Object.fromEntries(parts.map(({ type, value }) => [type, value]))
+  return `${date.year}-${date.month}-${date.day}`
 }
 
 exports.getSiigoStatus = onCall({ cors: callableCorsOrigins, invoker: 'public', secrets: [siigoUsername, siigoAccessKey] }, async (request) => {
-  ensureSiigoRole(request)
+  await ensureSiigoAccess(request)
   try {
     await siigoRequest('/customers?page=1&page_size=1')
     return { configured: true, connected: true }
@@ -666,7 +678,7 @@ exports.getSiigoStatus = onCall({ cors: callableCorsOrigins, invoker: 'public', 
 })
 
 exports.searchSiigoCustomers = onCall({ cors: callableCorsOrigins, invoker: 'public', secrets: [siigoUsername, siigoAccessKey] }, async (request) => {
-  ensureSiigoRole(request)
+  await ensureSiigoAccess(request, ['clientes', 'view'])
   const { identification: nit, checkDigit } = parseSiigoNit(request.data?.nit, request.data?.checkDigit)
   if (nit.length < 3 || nit.length > 20) throw new HttpsError('invalid-argument', 'Escribe un NIT válido para buscar en Siigo.')
   const response = await siigoRequest(`/customers?${new URLSearchParams({ identification: nit, active: 'true', type: 'Customer', page: '1', page_size: '100' })}`)
@@ -683,7 +695,7 @@ exports.searchSiigoCustomers = onCall({ cors: callableCorsOrigins, invoker: 'pub
 })
 
 exports.searchSiigoProductByCode = onCall({ cors: callableCorsOrigins, invoker: 'public', secrets: [siigoUsername, siigoAccessKey] }, async (request) => {
-  ensureSiigoRole(request)
+  await ensureSiigoAccess(request, ['servicios', 'view'])
   const code = String(request.data?.code || '').trim()
   if (!code || code.length > 30 || /\s/.test(code)) throw new HttpsError('invalid-argument', 'Escribe un código de producto o servicio válido.')
   const response = await siigoRequest(`/products?${new URLSearchParams({ code, page: '1', page_size: '20' })}`)
@@ -692,21 +704,38 @@ exports.searchSiigoProductByCode = onCall({ cors: callableCorsOrigins, invoker: 
   return product ? { id: product.id, code: product.code, name: product.name || '' } : null
 })
 
-exports.linkSiigoCustomer = onCall({ cors: callableCorsOrigins, invoker: 'public' }, async (request) => {
-  ensureSiigoRole(request)
+exports.linkSiigoCustomer = onCall({ cors: callableCorsOrigins, invoker: 'public', secrets: [siigoUsername, siigoAccessKey] }, async (request) => {
+  await ensureSiigoAccess(request, ['clientes', 'edit'])
   const { clientId, siigoCustomerId, identification, branchOffice } = request.data || {}
   if (typeof clientId !== 'string' || !clientId || clientId.includes('/') || typeof siigoCustomerId !== 'string' || !siigoCustomerId || !/^[\da-f-]{36}$/i.test(siigoCustomerId)) {
     throw new HttpsError('invalid-argument', 'Selecciona un cliente de Siigo válido.')
   }
-  const siigoNit = parseSiigoNit(identification, request.data?.checkDigit)
-  const nit = siigoNit.identification
-  if (!nit || !Number.isInteger(Number(branchOffice)) || Number(branchOffice) < 0) throw new HttpsError('invalid-argument', 'El NIT o la sucursal de Siigo no son válidos.')
+  const selected = parseSiigoNit(identification, request.data?.checkDigit)
+  if (!selected.identification || branchOffice == null || !/^\d+$/.test(String(branchOffice)) ||
+    !Number.isSafeInteger(Number(branchOffice))) {
+    throw new HttpsError('invalid-argument', 'El NIT o la sucursal seleccionada no es válida.')
+  }
+  const remote = await (await siigoRequest(`/customers/${siigoCustomerId}`)).json()
+  const checkDigit = String(remote?.check_digit ?? '')
+  if (remote?.id !== siigoCustomerId || remote?.active !== true ||
+      !matchesSiigoBranch(remote, { identification: selected.identification, branchOffice }) ||
+      (selected.checkDigit && selected.checkDigit !== checkDigit)) {
+    throw new HttpsError('failed-precondition', 'El tercero activo de Siigo no coincide con el NIT y la sucursal seleccionados.')
+  }
   const clientRef = db.collection('clientes').doc(clientId)
-  const client = await clientRef.get()
-  if (!client.exists) throw new HttpsError('not-found', 'No se encontró el cliente de SisFumi.')
-  const clientNit = parseSiigoNit(client.data().nit || client.data().numeroIdentificacion, client.data().checkDigit)
-  if (clientNit.identification !== nit || (clientNit.checkDigit && siigoNit.checkDigit && clientNit.checkDigit !== siigoNit.checkDigit)) throw new HttpsError('failed-precondition', 'El NIT o dígito de verificación del cliente no coincide con Siigo.')
-  await clientRef.set({ siigo: { customerId: siigoCustomerId, identification: nit, checkDigit: siigoNit.checkDigit, branchOffice: Number(branchOffice), linkedAt: admin.firestore.FieldValue.serverTimestamp(), linkedBy: request.auth.uid } }, { merge: true })
+  await db.runTransaction(async (transaction) => {
+    const client = await transaction.get(clientRef)
+    if (!client.exists) throw new HttpsError('not-found', 'No se encontró el cliente de SisFumi.')
+    const local = parseSiigoNit(client.data().nit || client.data().numeroIdentificacion, client.data().checkDigit)
+    if (local.identification !== selected.identification || (local.checkDigit && local.checkDigit !== checkDigit)) {
+      throw new HttpsError('failed-precondition', 'El NIT o dígito de verificación del cliente no coincide con Siigo.')
+    }
+    transaction.update(clientRef, { siigo: {
+      customerId: remote.id, identification: selected.identification, checkDigit,
+      branchOffice: Number(remote.branch_office ?? 0),
+      linkedAt: admin.firestore.FieldValue.serverTimestamp(), linkedBy: request.auth.uid,
+    } })
+  })
   return { success: true }
 })
 
@@ -860,19 +889,20 @@ async function runSiigoBulkLink({ apply, uid, resolutions = {} }) {
 }
 
 exports.previewSiigoBulkLink = onCall({ cors: callableCorsOrigins, invoker: 'public', secrets: [siigoUsername, siigoAccessKey], timeoutSeconds: 300, memory: '512MiB' }, async (request) => {
-  ensureSiigoRole(request)
+  await ensureSiigoAccess(request, ['clientes', 'view'])
   return runSiigoBulkLink({ apply: false, uid: request.auth.uid })
 })
 
 exports.applySiigoBulkLink = onCall({ cors: callableCorsOrigins, invoker: 'public', secrets: [siigoUsername, siigoAccessKey], timeoutSeconds: 300, memory: '512MiB' }, async (request) => {
-  ensureSiigoRole(request)
+  await ensureSiigoAccess(request, ['clientes', 'edit'])
   if (request.data?.confirm !== true) throw new HttpsError('failed-precondition', 'Confirma la ejecución del vínculo masivo.')
   const resolutions = request.data?.resolutions && typeof request.data.resolutions === 'object' ? request.data.resolutions : {}
   return runSiigoBulkLink({ apply: true, uid: request.auth.uid, resolutions })
 })
 
-exports.getSiigoInvoices = onCall({ cors: callableCorsOrigins, invoker: 'public', secrets: [siigoUsername, siigoAccessKey] }, async (request) => {
-  ensureSiigoRole(request)
+exports.getSiigoInvoices = onCall({ cors: callableCorsOrigins, invoker: 'public', secrets: [siigoUsername, siigoAccessKey], timeoutSeconds: 180 }, async (request) => {
+  await ensureSiigoAccess(request, ['clientes', 'view'])
+  if (request.data?.source === 'planeacion') await ensureSiigoAccess(request, ['planeacion', 'view'])
   const { clientId, dateStart, dateEnd } = request.data || {}
   if (typeof clientId !== 'string' || !clientId || clientId.includes('/')) throw new HttpsError('invalid-argument', 'Selecciona un cliente válido.')
   const validDate = (value) => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`)) && new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value
@@ -883,12 +913,21 @@ exports.getSiigoInvoices = onCall({ cors: callableCorsOrigins, invoker: 'public'
   if (!client.exists) throw new HttpsError('not-found', 'No se encontró el cliente de SisFumi.')
   const link = client.data().siigo
   if (!link?.identification) return { invoices: [], linked: false }
-  const params = new URLSearchParams({ customer_identification: link.identification, customer_branch_office: String(link.branchOffice ?? 0), page: '1', page_size: '100' })
-  if (dateStart) params.set('date_start', dateStart)
-  if (dateEnd) params.set('date_end', dateEnd)
-  const response = await siigoRequest(`/invoices?${params}`)
-  const data = await response.json()
-  return { linked: true, invoices: (data.results || []).map((invoice) => ({ id: invoice.id, name: invoice.name || `${invoice.prefix || ''}-${invoice.number || ''}`, date: invoice.date || '', total: invoice.total ?? invoice.total_value ?? 0, balance: invoice.balance ?? null, annulled: invoice.annulled === true, dueDates: Array.isArray(invoice.payments) ? invoice.payments.map((payment) => payment.due_date).filter((date) => typeof date === 'string') : [], items: Array.isArray(invoice.items) ? invoice.items.map((item) => ({ code: String(item.code || ''), description: String(item.description || ''), quantity: Number(item.quantity || 0), total: Number(item.total || 0) })) : [], customerBranchOffice: invoice.customer?.branch_office ?? link.branchOffice })) }
+  const today = siigoToday()
+  const invoices = await listInvoicePages(async (page, pageSize) => {
+    const params = new URLSearchParams({
+      customer_identification: link.identification, customer_branch_office: String(link.branchOffice ?? 0),
+      page: String(page), page_size: String(pageSize),
+    })
+    if (dateStart) params.set('date_start', dateStart)
+    if (dateEnd) params.set('date_end', dateEnd)
+    return (await siigoRequest(`/invoices?${params}`)).json()
+  }).catch((error) => {
+    if (error instanceof HttpsError) throw error
+    logger.warn('Siigo invoice pagination did not complete', { reason: error.message })
+    throw new HttpsError('unavailable', 'No se pudo completar el listado de facturas de Siigo.')
+  })
+  return { linked: true, invoices: invoices.filter((invoice) => matchesSiigoBranch(invoice.customer, link)).map((invoice) => ({ id: invoice.id, name: invoice.name || `${invoice.prefix || ''}-${invoice.number || ''}`, date: invoice.date || '', total: invoice.total ?? invoice.total_value ?? 0, balance: invoice.balance ?? null, overdueBalance: overdueBalance(invoice, today), annulled: invoice.annulled === true, dueDates: Array.isArray(invoice.payments) ? invoice.payments.map((payment) => payment.due_date).filter((date) => typeof date === 'string') : [], items: Array.isArray(invoice.items) ? invoice.items.map((item) => ({ code: String(item.code || ''), description: String(item.description || ''), quantity: Number(item.quantity || 0), total: Number(item.total || 0) })) : [], customerBranchOffice: invoice.customer?.branch_office ?? link.branchOffice })) }
 })
 
 function toPublicSiigoPortfolioSummary(summary, cached = false) {
@@ -901,11 +940,12 @@ function toPublicSiigoPortfolioSummary(summary, cached = false) {
 
 exports.getSiigoPortfolioSummary = onCall({ cors: callableCorsOrigins, invoker: 'public', secrets: [siigoUsername, siigoAccessKey], timeoutSeconds: 180, memory: '512MiB' }, async (request) => {
   assertRole(request, FINANCIAL_ROLES)
+  ensureModuleAccess(await getRestrictions(request), 'reportes', 'view')
   const requestedZone = String(request.data?.zone || '').trim()
   if (requestedZone.length > 100) throw new HttpsError('invalid-argument', 'La zona seleccionada no es válida.')
   const cacheKey = requestedZone ? Buffer.from(requestedZone).toString('base64url') : 'all'
   // Nueva versión para reemplazar la caché sin paginación de facturas.
-  const cacheRef = db.collection('siigo_portfolio_cache').doc(`v6_${cacheKey}`)
+  const cacheRef = db.collection('siigo_portfolio_cache').doc(`v7_${cacheKey}`)
   const forceRefresh = request.data?.forceRefresh === true
   let cachedRecord = null
   let cachedSummary = null
@@ -965,7 +1005,7 @@ exports.getSiigoPortfolioSummary = onCall({ cors: callableCorsOrigins, invoker: 
     : {
       zone: requestedZone || 'Todos', linkedCustomers: customers.length, processedCustomers: 0,
       invoiceCount: 0, openInvoiceCount: 0, overdueInvoiceCount: 0, paidInvoiceCount: 0,
-      unknownBalanceInvoiceCount: 0, totalOpenBalance: 0, totalOverdueBalance: 0,
+      unknownBalanceInvoiceCount: 0, unknownOverdueInvoiceCount: 0, totalOpenBalance: 0, totalOverdueBalance: 0,
       clientsWithOverdueBalance: 0, topOverdueClients: [], allOverdueClients: [],
       updatedAt: new Date().toISOString(), cached: false, partial: false, complete: false,
       nextOffset: 0, truncatedCustomers: 0, multiPageCustomers: 0,
@@ -984,7 +1024,7 @@ exports.getSiigoPortfolioSummary = onCall({ cors: callableCorsOrigins, invoker: 
     .map((done, index) => done ? null : { customer: customers[index], index, page: Number(summary.nextPages[index]) || 1 })
     .filter(Boolean)
     .slice(0, batchSize)
-  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date())
+  const today = siigoToday()
   const responses = await Promise.allSettled(work.map(async (item) => {
     const params = new URLSearchParams({ customer_identification: item.customer.identification, customer_branch_office: String(item.customer.branchOffice), page: String(item.page), page_size: '100' })
     const response = await siigoRequest(`/invoices?${params}`)
@@ -1021,7 +1061,8 @@ exports.getSiigoPortfolioSummary = onCall({ cors: callableCorsOrigins, invoker: 
       }
       summary.openInvoiceCount++
       summary.totalOpenBalance += balance
-      const isOverdue = Array.isArray(invoice.payments) && invoice.payments.some((payment) => typeof payment.due_date === 'string' && payment.due_date < today)
+      const overdue = overdueBalance(invoice, today)
+      if (overdue === null) summary.unknownOverdueInvoiceCount++
       const key = `${item.customer.identification}:${item.customer.branchOffice}`
       const previous = allOverdueClients.get(key)
       if (previous) previous.openBalance += balance
@@ -1030,10 +1071,10 @@ exports.getSiigoPortfolioSummary = onCall({ cors: callableCorsOrigins, invoker: 
         identification: item.customer.identification, branchOffice: item.customer.branchOffice,
         openBalance: balance, overdueBalance: 0,
       })
-      if (isOverdue) {
+      if (overdue > 0) {
         summary.overdueInvoiceCount++
-        summary.totalOverdueBalance += balance
-        allOverdueClients.get(key).overdueBalance += balance
+        summary.totalOverdueBalance += overdue
+        allOverdueClients.get(key).overdueBalance += overdue
       }
     }
     if (hasMorePages) summary.nextPages[item.index] = item.page + 1
@@ -1056,7 +1097,7 @@ exports.getSiigoPortfolioSummary = onCall({ cors: callableCorsOrigins, invoker: 
 })
 
 exports.getSiigoLinkableVisits = onCall({ cors: callableCorsOrigins, invoker: 'public' }, async (request) => {
-  ensureSiigoRole(request)
+  await ensureSiigoAccess(request, ['clientes', 'view'], ['planeacion', 'view'])
   const { clientId } = request.data || {}
   if (typeof clientId !== 'string' || !clientId || clientId.includes('/')) throw new HttpsError('invalid-argument', 'Selecciona un cliente válido.')
   const client = await db.collection('clientes').doc(clientId).get()
@@ -1081,7 +1122,7 @@ exports.getSiigoLinkableVisits = onCall({ cors: callableCorsOrigins, invoker: 'p
 })
 
 exports.linkSiigoInvoiceToVisits = onCall({ cors: callableCorsOrigins, invoker: 'public', secrets: [siigoUsername, siigoAccessKey] }, async (request) => {
-  ensureSiigoRole(request)
+  await ensureSiigoAccess(request, ['clientes', 'view'], ['planeacion', 'edit'])
   const { clientId, invoiceId, visits } = request.data || {}
   if (typeof clientId !== 'string' || !clientId || clientId.includes('/') || typeof invoiceId !== 'string' || !/^[\da-f-]{36}$/i.test(invoiceId) || !Array.isArray(visits) || !visits.length || visits.length > 100) {
     throw new HttpsError('invalid-argument', 'Selecciona una factura existente y entre 1 y 100 visitas.')
@@ -1096,7 +1137,7 @@ exports.linkSiigoInvoiceToVisits = onCall({ cors: callableCorsOrigins, invoker: 
   // Leer y validar el documento ya emitido en Siigo. SisFumi nunca lo crea ni lo modifica.
   const invoiceResponse = await siigoRequest(`/invoices/${invoiceId}`)
   const invoice = await invoiceResponse.json()
-  if (normalizeNit(invoice.customer?.identification) !== normalizeNit(customerLink.identification) || Number(invoice.customer?.branch_office ?? 0) !== Number(customerLink.branchOffice ?? 0)) {
+  if (invoice?.id !== invoiceId || !matchesSiigoBranch(invoice.customer, customerLink)) {
     throw new HttpsError('failed-precondition', 'La factura de Siigo no corresponde al NIT y la sucursal vinculados.')
   }
   if (invoice.annulled === true) throw new HttpsError('failed-precondition', 'No se puede vincular una factura anulada.')
@@ -1178,16 +1219,14 @@ exports.linkSiigoInvoiceToVisits = onCall({ cors: callableCorsOrigins, invoker: 
 })
 
 exports.getSiigoInvoicePdf = onCall({ cors: callableCorsOrigins, invoker: 'public', secrets: [siigoUsername, siigoAccessKey] }, async (request) => {
-  ensureSiigoRole(request)
+  await ensureSiigoAccess(request, ['clientes', 'view'])
   const { clientId, invoiceId } = request.data || {}
   if (typeof clientId !== 'string' || !clientId || clientId.includes('/') || typeof invoiceId !== 'string' || !/^[\da-f-]{36}$/i.test(invoiceId)) throw new HttpsError('invalid-argument', 'La factura seleccionada no es válida.')
   const client = await db.collection('clientes').doc(clientId).get()
   if (!client.exists || !client.data().siigo?.identification) throw new HttpsError('permission-denied', 'El cliente no está vinculado con Siigo.')
   const link = client.data().siigo
-  const params = new URLSearchParams({ customer_identification: link.identification, customer_branch_office: String(link.branchOffice ?? 0), page: '1', page_size: '100' })
-  const invoicesResponse = await siigoRequest(`/invoices?${params}`)
-  const invoicesData = await invoicesResponse.json()
-  if (!(invoicesData.results || []).some((invoice) => invoice.id === invoiceId)) {
+  const invoice = await (await siigoRequest(`/invoices/${invoiceId}`)).json()
+  if (invoice?.id !== invoiceId || !matchesSiigoBranch(invoice.customer, link)) {
     throw new HttpsError('permission-denied', 'La factura no pertenece al cliente y sucursal vinculados.')
   }
   const response = await siigoRequest(`/invoices/${invoiceId}/pdf`)

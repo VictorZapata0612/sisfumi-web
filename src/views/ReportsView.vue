@@ -193,7 +193,8 @@ function reportTables() {
         ['Facturas abiertas', portfolio.openInvoiceCount],
         ['Saldo pendiente conocido', portfolio.totalOpenBalance],
         ['Facturas vencidas', portfolio.overdueInvoiceCount],
-        ['Saldo vencido', portfolio.totalOverdueBalance],
+        ['Saldo vencido confirmado', portfolio.totalOverdueBalance],
+        ['Facturas con vencido por confirmar', portfolio.unknownOverdueInvoiceCount ?? 'No informado'],
         ['Facturas pagadas', portfolio.paidInvoiceCount],
         ['Facturas sin saldo informado', portfolio.unknownBalanceInvoiceCount],
       ],
@@ -368,7 +369,7 @@ async function exportReport(format: 'pdf' | 'xlsx') {
             <p v-if="siigoStore.portfolioLoading" class="muted border-b border-[var(--shell-border)] px-4 py-2 text-xs" role="status"><i class="fas fa-spinner fa-spin mr-1" aria-hidden="true"></i>Actualizando cartera: {{ siigoStore.portfolio.processedCustomers }} de {{ siigoStore.portfolio.linkedCustomers }} vinculaciones…</p>
             <div class="grid gap-px bg-[var(--shell-border)] sm:grid-cols-2 xl:grid-cols-4">
               <article class="portfolio-stat"><p class="muted text-xs">Saldo pendiente conocido</p><p class="mt-1 text-2xl font-extrabold tabular-nums">{{ money.format(siigoStore.portfolio.totalOpenBalance) }}</p><p class="muted text-xs">{{ number.format(siigoStore.portfolio.openInvoiceCount) }} facturas abiertas</p></article>
-              <article class="portfolio-stat"><p class="muted text-xs">Saldo vencido</p><p class="mt-1 text-2xl font-extrabold tabular-nums text-red-700 dark:text-red-300">{{ money.format(siigoStore.portfolio.totalOverdueBalance) }}</p><p class="muted text-xs">{{ number.format(siigoStore.portfolio.overdueInvoiceCount) }} facturas vencidas</p></article>
+              <article class="portfolio-stat"><p class="muted text-xs">Saldo vencido confirmado</p><p class="mt-1 text-2xl font-extrabold tabular-nums text-red-700 dark:text-red-300">{{ money.format(siigoStore.portfolio.totalOverdueBalance) }}</p><p class="muted text-xs">{{ number.format(siigoStore.portfolio.overdueInvoiceCount) }} facturas vencidas</p><p v-if="siigoStore.portfolio.unknownOverdueInvoiceCount" class="muted text-xs">{{ siigoStore.portfolio.unknownOverdueInvoiceCount }} con vencido por confirmar</p></article>
               <article class="portfolio-stat"><p class="muted text-xs">Clientes con saldo vencido</p><p class="mt-1 text-2xl font-extrabold tabular-nums">{{ number.format(siigoStore.portfolio.clientsWithOverdueBalance) }}</p><p class="muted text-xs">{{ siigoStore.portfolio.processedCustomers }} de {{ siigoStore.portfolio.linkedCustomers }} vinculaciones consultadas</p></article>
               <article class="portfolio-stat"><p class="muted text-xs">Facturas pagadas</p><p class="mt-1 text-2xl font-extrabold tabular-nums">{{ number.format(siigoStore.portfolio.paidInvoiceCount) }}</p><p class="muted text-xs">{{ number.format(siigoStore.portfolio.unknownBalanceInvoiceCount) }} sin saldo informado</p></article>
             </div>

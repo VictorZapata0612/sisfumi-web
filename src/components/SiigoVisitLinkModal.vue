@@ -16,6 +16,7 @@ interface SiigoInvoiceOption {
   annulled: boolean
   items: SiigoInvoiceItem[]
   dueDates: string[]
+  overdueBalance?: number | null
 }
 
 const props = defineProps<{ show: boolean; clients: Client[] }>()
@@ -73,7 +74,7 @@ async function loadClientData() {
   try {
     const [visitOptions, invoiceResult] = await Promise.all([
       planning.fetchSiigoLinkableVisits(clientId.value),
-      httpsCallable<{ clientId: string }, { invoices: SiigoInvoiceOption[] }>(functions, 'getSiigoInvoices')({ clientId: clientId.value }),
+      httpsCallable<{ clientId: string; source: 'planeacion' }, { invoices: SiigoInvoiceOption[] }>(functions, 'getSiigoInvoices', { timeout: 180_000 })({ clientId: clientId.value, source: 'planeacion' }),
     ])
     visits.value = visitOptions
     invoices.value = invoiceResult.data.invoices.filter(invoice => !invoice.annulled)

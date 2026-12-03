@@ -80,12 +80,13 @@ interface SiigoInvoice {
   balance: number | null
   annulled: boolean
   dueDates: string[]
+  overdueBalance?: number | null
 }
 const siigoInvoices = ref<SiigoInvoice[]>([])
 const siigoInvoiceFrom = ref('')
 const siigoInvoiceTo = ref('')
 const siigoPaymentFilter = ref('Todos')
-const siigoPaymentStatuses = ['Todos', 'Pendiente', 'Vencida', 'Pagada', 'Anulada'] as const
+const siigoPaymentStatuses = ['Todos', 'Pendiente', 'Vencida', 'Pagada', 'Anulada', 'Por confirmar'] as const
 function siigoPaymentStatus(invoice: SiigoInvoice) {
   return getSiigoPaymentStatus(invoice)
 }
@@ -150,7 +151,7 @@ async function loadSiigoInvoices() {
   siigoInvoicesBusy.value = true
   siigoError.value = ''
   try {
-    const result = await httpsCallable(functions, 'getSiigoInvoices')({
+    const result = await httpsCallable(functions, 'getSiigoInvoices', { timeout: 180_000 })({
       clientId: client.id,
       dateStart: siigoInvoiceFrom.value || undefined,
       dateEnd: siigoInvoiceTo.value || undefined,

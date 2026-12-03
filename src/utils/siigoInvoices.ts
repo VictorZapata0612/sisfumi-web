@@ -2,9 +2,10 @@ export interface SiigoInvoicePaymentState {
   balance: number | null
   annulled: boolean
   dueDates: string[]
+  overdueBalance?: number | null
 }
 
-export type SiigoPaymentStatus = 'Pendiente' | 'Vencida' | 'Pagada' | 'Anulada'
+export type SiigoPaymentStatus = 'Pendiente' | 'Vencida' | 'Pagada' | 'Anulada' | 'Por confirmar'
 
 export function colombiaToday() {
   const parts = new Intl.DateTimeFormat('en-CA', {
@@ -17,6 +18,7 @@ export function colombiaToday() {
 export function siigoPaymentStatus(invoice: SiigoInvoicePaymentState): SiigoPaymentStatus {
   if (invoice.annulled) return 'Anulada'
   if (invoice.balance !== null && invoice.balance <= 0) return 'Pagada'
-  if (invoice.dueDates.some((date) => date < colombiaToday())) return 'Vencida'
+  if (invoice.overdueBalance == null) return 'Por confirmar'
+  if (invoice.overdueBalance > 0) return 'Vencida'
   return 'Pendiente'
 }
