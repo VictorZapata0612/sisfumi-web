@@ -31,8 +31,10 @@ type Report = {
     includedVisits: number
     invoiceCount: number
     linkedInvoiceValue: number
+    issuedInYearCount: number
+    issuedInYearValue: number
     monthly: { completed: number; linked: number; unlinked: number; included: number }[]
-    invoices: { invoiceId: string; invoiceName: string; invoiceDate: string; clientName: string; invoiceTotal: number; linkedVisits: number; includedVisits: number }[]
+    invoices: { invoiceId: string; invoiceName: string; invoiceDate: string; clientName: string; invoiceTotal: number; linkedVisits: number; includedVisits: number; localBranches: string[] }[]
   }
 }
 
@@ -61,6 +63,8 @@ const years = Array.from({ length: 5 }, (_, index) => year.value - index)
 const months = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic']
 const active = ref<Tab>('summary')
 const report = ref<Report>()
+const siigoInvoicePage = ref(1)
+const siigoInvoicePageSize = 50
 const generatedFor = ref<{ year: number; zone: string }>()
 const loading = ref(false)
 const exporting = ref(false)
@@ -85,6 +89,9 @@ const statistics = computed(() => {
 const monthlyVisits = computed(() => ops.value?.months.map((item) => item.visits) ?? [])
 const monthlyCompleted = computed(() => ops.value?.months.map((item) => item.completed) ?? [])
 const financeTrend = computed(() => report.value?.monthlyTrend ?? [])
+const siigoInvoiceRows = computed(() => report.value?.siigoReconciliation?.invoices ?? [])
+const siigoInvoicePages = computed(() => Math.max(1, Math.ceil(siigoInvoiceRows.value.length / siigoInvoicePageSize)))
+const visibleSiigoInvoiceRows = computed(() => siigoInvoiceRows.value.slice((siigoInvoicePage.value - 1) * siigoInvoicePageSize, siigoInvoicePage.value * siigoInvoicePageSize))
 const seriesMax = computed(() => Math.max(1, ...monthlyVisits.value))
 const breakdownTitle = computed(() => ({
   summary: 'Actividad por zona',
@@ -124,6 +131,7 @@ async function generate() {
     const portfolioPromise = siigoStore.fetchPortfolio({ zone: zone.value === 'Todos' ? undefined : zone.value })
     const [result] = await Promise.all([reportPromise, portfolioPromise])
     report.value = result.data
+    siigoInvoicePage.value = 1
     generatedFor.value = filters
   } catch (err) {
     if (active.value !== 'portfolio') {
@@ -171,7 +179,9 @@ function reportTables() {
         ['Visitas realizadas sin vínculo Siigo', siigo.unlinkedVisits],
         ['Refuerzos incluidos sin cobro aparte', siigo.includedVisits],
         ['Facturas Siigo asociadas', siigo.invoiceCount],
-        ['Valor completo de las facturas asociadas (no prorrateado)', siigo.linkedInvoiceValue],
+        ['Facturas vinculadas emitidas en el año seleccionado', siigo.issuedInYearCount],
+        ['Valor completo de esas facturas (no prorrateado)', siigo.issuedInYearValue],
+        ['Valor completo de todas las facturas vinculadas a visitas del periodo', siigo.linkedInvoiceValue],
       ],
     }, {
       title: 'Ejecución mensual frente a Siigo', columns: ['Mes', 'Realizadas', 'Con factura Siigo', 'Sin vínculo Siigo', 'Incluidas'],
@@ -181,8 +191,8 @@ function reportTables() {
       }),
     }, {
       title: 'Facturas Siigo vinculadas a visitas del periodo',
-      columns: ['Factura', 'Cliente', 'Fecha', 'Visitas vinculadas', 'Incluidas', 'Valor total factura'],
-      rows: siigo.invoices.map((invoice) => [invoice.invoiceName, invoice.clientName, invoice.invoiceDate, invoice.linkedVisits, invoice.includedVisits, invoice.invoiceTotal]),
+      columns: ['Factura', 'Cliente', 'Fecha de emisión', 'Sedes SisFumi', 'Visitas vinculadas', 'Incluidas', 'Valor total factura'],
+      rows: siigo.invoices.map((invoice) => [invoice.invoiceName, invoice.clientName, invoice.invoiceDate, invoice.localBranches.join(', '), invoice.linkedVisits, invoice.includedVisits, invoice.invoiceTotal]),
     })
   }
   if (siigoStore.portfolio) {
@@ -346,12 +356,16 @@ async function exportReport(format: 'pdf' | 'xlsx') {
           </table></div>
         </section>
         <section class="panel overflow-hidden">
-          <div class="p-4"><h2 class="font-bold">Facturas Siigo asociadas</h2><p class="muted mt-1 text-xs">El valor corresponde al total completo de cada factura vinculada, no está distribuido entre sus visitas.</p></div>
+          <div class="p-4"><h2 class="font-bold">Facturas vinculadas a visitas del periodo</h2><p class="muted mt-1 text-xs">Cada total completo se muestra una sola vez en esta lista. Puede incluir facturas emitidas fuera del periodo operativo; entre las vinculadas, {{ number.format(report.siigoReconciliation.issuedInYearCount) }} se emitieron en {{ generatedFor?.year }} por {{ money.format(report.siigoReconciliation.issuedInYearValue) }}.</p></div>
           <div class="overflow-x-auto"><table class="report-table w-full text-left text-sm">
-            <thead><tr><th scope="col">Factura</th><th scope="col">Cliente</th><th scope="col">Fecha</th><th scope="col">Visitas</th><th scope="col">Incluidas</th><th scope="col">Valor total</th></tr></thead>
-            <tbody><tr v-for="invoice in report.siigoReconciliation.invoices" :key="invoice.invoiceId"><td class="font-semibold">{{ invoice.invoiceName }}</td><td>{{ invoice.clientName }}</td><td>{{ invoice.invoiceDate || '—' }}</td><td>{{ number.format(invoice.linkedVisits) }}</td><td>{{ number.format(invoice.includedVisits) }}</td><td>{{ money.format(invoice.invoiceTotal) }}</td></tr>
-              <tr v-if="!report.siigoReconciliation.invoices.length"><td colspan="6" class="muted text-center">No hay facturas Siigo vinculadas a visitas realizadas en este periodo.</td></tr></tbody>
+            <thead><tr><th scope="col">Factura</th><th scope="col">Cliente</th><th scope="col">Fecha emisión</th><th scope="col">Sedes SisFumi</th><th scope="col">Visitas</th><th scope="col">Incluidas</th><th scope="col">Valor total</th></tr></thead>
+            <tbody><tr v-for="invoice in visibleSiigoInvoiceRows" :key="invoice.invoiceId"><td class="font-semibold">{{ invoice.invoiceName }}</td><td>{{ invoice.clientName }}</td><td>{{ invoice.invoiceDate || '—' }}</td><td>{{ invoice.localBranches.join(', ') }}</td><td>{{ number.format(invoice.linkedVisits) }}</td><td>{{ number.format(invoice.includedVisits) }}</td><td>{{ money.format(invoice.invoiceTotal) }}</td></tr>
+              <tr v-if="!report.siigoReconciliation.invoices.length"><td colspan="7" class="muted text-center">No hay facturas Siigo vinculadas a visitas realizadas en este periodo.</td></tr></tbody>
           </table></div>
+          <footer v-if="siigoInvoicePages > 1" class="flex items-center justify-between border-t border-[var(--shell-border)] p-3 text-xs">
+            <span class="muted">{{ siigoInvoiceRows.length }} facturas</span>
+            <div class="flex items-center gap-2"><button type="button" class="report-button" :disabled="siigoInvoicePage <= 1" @click="siigoInvoicePage--">Anterior</button><span>Página {{ siigoInvoicePage }} de {{ siigoInvoicePages }}</span><button type="button" class="report-button" :disabled="siigoInvoicePage >= siigoInvoicePages" @click="siigoInvoicePage++">Siguiente</button></div>
+          </footer>
         </section>
         <p class="muted text-xs">La sección refleja las asociaciones guardadas en SisFumi; no sustituye el estado de pago que Siigo reporta en la ficha del cliente.</p>
       </template>

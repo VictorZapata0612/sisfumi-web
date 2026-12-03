@@ -35,6 +35,7 @@ const visitCursor = ref<string | null>(null)
 const loading = ref(false)
 const loadingMoreVisits = ref(false)
 const saving = ref(false)
+const confirmMultipleBranches = ref(false)
 const error = ref('')
 const MAX_LINKED_VISITS = 100
 
@@ -42,6 +43,15 @@ const linkedClients = computed(() => props.clients.filter(client => client.siigo
 const selectedClient = computed(() => linkedClients.value.find(client => client.id === clientId.value))
 const selectedInvoice = computed(() => invoices.value.find(invoice => invoice.id === invoiceId.value))
 const selectedCount = computed(() => selectedVisitIds.value.length)
+const selectedBranchKey = computed(() => visits.value
+  .filter(visit => selectedVisitIds.value.includes(visit.id))
+  .map(visit => visit.branchKey || visit.branch)
+  .filter(Boolean)
+  .sort()
+  .join('|'))
+const hasMultipleBranches = computed(() => new Set(selectedBranchKey.value.split('|').filter(Boolean)).size > 1)
+
+watch(selectedBranchKey, () => { confirmMultipleBranches.value = false })
 
 function expectedProductCode(visit: SiigoLinkableVisit) {
   const services = selectedClient.value?.serviceSheet?.services || []
@@ -60,6 +70,7 @@ watch(() => props.show, async (show) => {
     invoices.value = []
     selectedVisitIds.value = []
     includedVisitIds.value = []
+    confirmMultipleBranches.value = false
     error.value = ''
     await nextTick()
     dialog.value?.showModal()
@@ -76,6 +87,7 @@ async function loadClientData() {
   invoices.value = []
   selectedVisitIds.value = []
   includedVisitIds.value = []
+  confirmMultipleBranches.value = false
   error.value = ''
   if (!clientId.value) return
   loading.value = true
@@ -126,14 +138,14 @@ function close() {
 }
 
 async function saveLink() {
-  if (!clientId.value || !invoiceId.value || !selectedVisitIds.value.length || selectedCount.value > MAX_LINKED_VISITS || saving.value) return
+  if (!clientId.value || !invoiceId.value || !selectedVisitIds.value.length || selectedCount.value > MAX_LINKED_VISITS || (hasMultipleBranches.value && !confirmMultipleBranches.value) || saving.value) return
   saving.value = true
   error.value = ''
   try {
     const result = await planning.linkSiigoInvoiceToVisits(clientId.value, invoiceId.value, selectedVisitIds.value.map(visitId => ({
       visitId,
       includedInInvoice: includedVisitIds.value.includes(visitId),
-    })))
+    })), confirmMultipleBranches.value)
     showToast({
       title: 'Factura vinculada',
       message: `${result.invoiceName} · ${result.linkedVisits} visitas asociadas en SisFumi.`,
@@ -203,6 +215,7 @@ const currency = new Intl.NumberFormat('es-CO', { style: 'currency', currency: '
                     <span v-if="expectedProductCode(visit)" class="mt-1 block text-xs" :class="selectedInvoice?.items?.some(item => item.code === expectedProductCode(visit)) ? 'text-emerald-400' : 'text-amber-400'">
                       Código {{ expectedProductCode(visit) }} · {{ selectedInvoice ? (selectedInvoice.items?.some(item => item.code === expectedProductCode(visit)) ? 'aparece en esta factura' : 'no aparece en esta factura') : 'pendiente de comparar' }}
                     </span>
+                    <span v-if="selectedInvoice && expectedProductCode(visit) && !selectedInvoice.items?.some(item => item.code === expectedProductCode(visit)) && !includedVisitIds.includes(visit.id)" class="mt-1 block text-xs text-amber-400">No se vinculará como facturable. Márcala como refuerzo incluido si no tuvo cobro aparte.</span>
                   </span>
                 </label>
                 <label class="flex items-center gap-2 pl-7 text-xs text-[var(--shell-muted)] sm:pl-0">
@@ -218,6 +231,11 @@ const currency = new Intl.NumberFormat('es-CO', { style: 'currency', currency: '
               </button>
             </div>
           </section>
+
+          <label v-if="hasMultipleBranches" class="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm" :class="saving ? 'opacity-60' : ''">
+            <input v-model="confirmMultipleBranches" type="checkbox" class="mt-1 accent-amber-600" :disabled="saving" />
+            <span>Confirmo que la factura existente de Siigo agrupa las visitas seleccionadas de {{ new Set(selectedBranchKey.split('|').filter(Boolean)).size }} sedes de este cliente. El servidor verificará el NIT, la sucursal Siigo y los códigos de producto facturables.</span>
+          </label>
 
           <section v-if="selectedInvoice" class="grid gap-3 rounded-xl border border-[var(--shell-border)] bg-[var(--shell-input)] p-4 sm:grid-cols-[1fr_auto] sm:items-center">
             <div><div class="flex flex-wrap items-center gap-2"><h3 class="font-bold">{{ selectedInvoice.name }}</h3><SiigoPaymentBadge :status="siigoPaymentStatus(selectedInvoice)" /></div><p class="mt-1 text-xs text-[var(--shell-muted)]">{{ formatDate(selectedInvoice.date) }} · Se comprobarán el NIT y la sucursal antes de guardar la relación.</p></div>
@@ -240,7 +258,7 @@ const currency = new Intl.NumberFormat('es-CO', { style: 'currency', currency: '
 
       <footer class="flex flex-wrap justify-end gap-2 border-t border-[var(--shell-border)] p-4">
         <button type="button" class="siigo-link-button" :disabled="saving" @click="close">Cancelar</button>
-        <button type="submit" class="siigo-link-button primary" :disabled="saving || loading || !clientId || !invoiceId || !selectedCount || selectedCount > MAX_LINKED_VISITS">
+        <button type="submit" class="siigo-link-button primary" :disabled="saving || loading || !clientId || !invoiceId || !selectedCount || selectedCount > MAX_LINKED_VISITS || (hasMultipleBranches && !confirmMultipleBranches)">
           <i v-if="saving" class="fas fa-spinner fa-spin mr-1" aria-hidden="true"></i>
           {{ saving ? 'Validando y vinculando…' : selectedCount ? `Vincular ${selectedCount} visitas` : 'Vincular visitas' }}
         </button>

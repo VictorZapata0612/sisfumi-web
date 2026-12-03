@@ -649,6 +649,23 @@ function parseSiigoNit(value, fallbackCheckDigit = '') {
   }
 }
 
+function getLocalVisitBranchKey(visit, client, strict = false) {
+  const normalize = (value) => String(value || '').trim().toLocaleLowerCase('es').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+  const name = String(visit.sucursal || '').trim()
+  const location = String(visit.ubicacion || '').trim()
+  const branches = Array.isArray(client.sucursales) ? client.sucursales : []
+  const matched = branches.find((branch) =>
+    (name && (normalize(branch.nombre) === normalize(name) || String(branch.id || '') === name)) ||
+    (location && normalize(branch.direccion) === normalize(location)),
+  )
+  if (matched) return String(matched.id || matched.nombre || matched.direccion)
+  if (!name || ['principal', 'sede principal'].includes(normalize(name))) return 'Principal'
+  if (!location && !strict) return name
+  if (location && normalize(location) === normalize(client.direccion)) return strict ? '' : 'Principal'
+  if (strict) return ''
+  return name || location || 'Principal'
+}
+
 async function ensureSiigoAccess(request, ...checks) {
   assertRole(request, ['Administrador', 'Jefe', 'Coordinador Nacional'])
   if (!checks.length) return
@@ -797,6 +814,210 @@ async function buildSiigoBulkLinkPlan() {
   throw new HttpsError('resource-exhausted', 'Siigo tiene más de 9.000 terceros activos. El proceso masivo necesita dividirse antes de aplicarse.')
 }
 
+function serializeSiigoBulkChange(change, clientData, uid) {
+  const data = { ...change.data }
+  if (data.siigo) {
+    data.siigo = { ...data.siigo, linkedBy: uid }
+    delete data.siigo.linkedAt
+  }
+  const parsed = parseSiigoNit(clientData.nit || clientData.numeroIdentificacion || '', clientData.checkDigit)
+  return {
+    clientId: change.ref.id,
+    data,
+    expected: {
+      identification: parsed.identification,
+      checkDigit: parsed.checkDigit,
+      siigoCustomerId: String(clientData.siigo?.customerId || ''),
+      siigoIdentification: String(clientData.siigo?.identification || ''),
+    },
+  }
+}
+
+async function persistSiigoBulkLinkPlan({ uid, counts, changes, clients, details }) {
+  const planId = require('node:crypto').randomUUID()
+  const planRef = db.collection('siigo_bulk_link_plans').doc(planId)
+  const clientsById = new Map(clients.map((doc) => [doc.id, doc.data()]))
+  const storedChanges = changes.map((change) => serializeSiigoBulkChange(change, clientsById.get(change.ref.id) || {}, uid))
+  const chunks = []
+  for (let offset = 0; offset < storedChanges.length; offset += 400) chunks.push(storedChanges.slice(offset, offset + 400))
+  await planRef.set({
+    createdBy: uid,
+    createdAt: admin.firestore.FieldValue.serverTimestamp(),
+    expiresAt: admin.firestore.Timestamp.fromMillis(Date.now() + 24 * 60 * 60 * 1000),
+    status: 'preparing',
+    counts,
+    baseChunkCount: chunks.length,
+    nextChunk: 0,
+    previewLimit: 200,
+  })
+  for (let index = 0; index < chunks.length; index++) {
+    await planRef.collection('chunks').doc(String(index).padStart(5, '0')).set({ changes: chunks[index] })
+  }
+  const ambiguous = details.filter((item) => item.status === 'ambiguous' && item.candidates?.length)
+  for (let offset = 0; offset < ambiguous.length; offset += 400) {
+    const batch = db.batch()
+    for (const item of ambiguous.slice(offset, offset + 400)) {
+      const clientData = clientsById.get(item.clientId) || {}
+      const parsed = parseSiigoNit(clientData.nit || clientData.numeroIdentificacion || '', clientData.checkDigit)
+      batch.set(planRef.collection('ambiguous').doc(item.clientId), {
+        identification: parsed.identification,
+        checkDigit: parsed.checkDigit,
+        candidates: item.candidates,
+      })
+    }
+    await batch.commit()
+  }
+  await planRef.update({ status: 'ready' })
+  return planId
+}
+
+async function applySiigoBulkLinkPlan({ planId, uid, resolutions = {} }) {
+  if (typeof planId !== 'string' || !/^[\da-f-]{36}$/i.test(planId)) throw new HttpsError('invalid-argument', 'Vuelve a generar la previsualización antes de aplicar los cambios.')
+  if (!resolutions || typeof resolutions !== 'object' || Array.isArray(resolutions) || Object.keys(resolutions).length > 200) {
+    throw new HttpsError('invalid-argument', 'Las sucursales seleccionadas no son válidas.')
+  }
+  const cleanResolutions = Object.fromEntries(Object.entries(resolutions)
+    .filter(([, customerId]) => typeof customerId === 'string' && customerId)
+    .sort(([a], [b]) => a.localeCompare(b)))
+  const signature = require('node:crypto').createHash('sha256').update(JSON.stringify(cleanResolutions)).digest('hex')
+  const planRef = db.collection('siigo_bulk_link_plans').doc(planId)
+  let planSnap = await planRef.get()
+  if (!planSnap.exists || planSnap.data().createdBy !== uid) throw new HttpsError('not-found', 'No se encontró esta previsualización de vinculación.')
+  let plan = planSnap.data()
+  if (plan.expiresAt?.toDate?.()?.getTime?.() < Date.now()) throw new HttpsError('deadline-exceeded', 'La previsualización venció. Genera una nueva antes de aplicar.')
+  if (plan.status === 'completed') return { applied: true, counts: plan.resultCounts || plan.counts, details: [], previewLimit: plan.previewLimit || 200, planId, resumed: true }
+  if (!['ready', 'preparing', 'applying'].includes(plan.status)) throw new HttpsError('failed-precondition', 'La previsualización todavía no está lista para aplicar.')
+
+  await db.runTransaction(async (transaction) => {
+    const current = await transaction.get(planRef)
+    if (!current.exists || current.data().createdBy !== uid) throw new HttpsError('not-found', 'No se encontró esta previsualización de vinculación.')
+    const currentPlan = current.data()
+    if (currentPlan.resolutionSignature && currentPlan.resolutionSignature !== signature) {
+      throw new HttpsError('failed-precondition', 'Las sucursales elegidas cambiaron. Genera una nueva previsualización para aplicar otra selección.')
+    }
+    if (!currentPlan.resolutionSignature) transaction.update(planRef, { resolutionSignature: signature, resolutions: cleanResolutions, status: 'preparing' })
+  })
+
+  planSnap = await planRef.get()
+  plan = planSnap.data()
+  let resolutionCount = Number(plan.resolutionCount) || 0
+  const resolvedChanges = []
+  if (plan.resolvedChunkCount === undefined) for (const [clientId, siigoCustomerId] of Object.entries(plan.resolutions || {})) {
+    const ambiguitySnap = await planRef.collection('ambiguous').doc(clientId).get()
+    if (!ambiguitySnap.exists) throw new HttpsError('failed-precondition', `La selección para el cliente ${clientId} ya no pertenece a la previsualización.`)
+    const ambiguity = ambiguitySnap.data()
+    const selected = (ambiguity.candidates || []).find((candidate) => candidate.id === siigoCustomerId)
+    if (!selected) throw new HttpsError('failed-precondition', 'Una sucursal seleccionada no está entre las opciones de la previsualización.')
+    const remote = await (await siigoRequest(`/customers/${selected.id}`)).json()
+    if (remote?.active !== true || !matchesSiigoBranch(remote, { identification: ambiguity.identification, branchOffice: selected.branchOffice }) ||
+      (ambiguity.checkDigit && String(remote.check_digit || '') !== ambiguity.checkDigit)) {
+      throw new HttpsError('failed-precondition', `La sucursal Siigo seleccionada para el NIT ${ambiguity.identification} cambió o ya no está activa.`)
+    }
+    resolvedChanges.push({
+      clientId,
+      expected: { identification: ambiguity.identification, checkDigit: ambiguity.checkDigit, siigoCustomerId: '', siigoIdentification: '' },
+      data: {
+        nit: ambiguity.identification,
+        ...(ambiguity.checkDigit ? { checkDigit: ambiguity.checkDigit } : {}),
+        siigo: {
+          customerId: remote.id,
+          identification: normalizeNit(remote.identification),
+          checkDigit: String(remote.check_digit || ''),
+          branchOffice: Number(remote.branch_office || 0),
+          linkedBy: uid,
+        },
+      },
+    })
+  }
+  const resolvedChunks = []
+  if (plan.resolvedChunkCount === undefined) {
+    for (let offset = 0; offset < resolvedChanges.length; offset += 400) resolvedChunks.push(resolvedChanges.slice(offset, offset + 400))
+    for (let index = 0; index < resolvedChunks.length; index++) {
+      await planRef.collection('resolved_chunks').doc(String(index).padStart(5, '0')).set({ changes: resolvedChunks[index] })
+    }
+    resolutionCount = resolvedChanges.length
+    await planRef.update({ status: 'applying', resolvedChunkCount: resolvedChunks.length, resolutionCount })
+  }
+  const baseChunkCount = Number(plan.baseChunkCount) || 0
+  const totalChunks = baseChunkCount + (Number(plan.resolvedChunkCount) || resolvedChunks.length)
+
+  while (true) {
+    const progressed = await db.runTransaction(async (transaction) => {
+      const current = await transaction.get(planRef)
+      if (!current.exists) throw new HttpsError('not-found', 'Se perdió el registro de la aplicación masiva.')
+      const currentPlan = current.data()
+      if (currentPlan.status === 'completed') return false
+      const index = Number(currentPlan.nextChunk) || 0
+      if (index >= totalChunks) {
+        transaction.update(planRef, { status: 'completed', completedAt: admin.firestore.FieldValue.serverTimestamp() })
+        return false
+      }
+      const chunkRef = index < baseChunkCount
+        ? planRef.collection('chunks').doc(String(index).padStart(5, '0'))
+        : planRef.collection('resolved_chunks').doc(String(index - baseChunkCount).padStart(5, '0'))
+      const chunkSnap = await transaction.get(chunkRef)
+      if (!chunkSnap.exists) throw new HttpsError('data-loss', `Falta el lote ${index + 1} de la previsualización.`)
+      const changes = chunkSnap.data().changes || []
+      const clientRefs = changes.map((change) => db.collection('clientes').doc(change.clientId))
+      const clientSnaps = await Promise.all(clientRefs.map((ref) => transaction.get(ref)))
+      let containsSiigoLink = false
+      for (let changeIndex = 0; changeIndex < changes.length; changeIndex++) {
+        const change = changes[changeIndex]
+        const snapshot = clientSnaps[changeIndex]
+        if (!snapshot.exists) throw new HttpsError('failed-precondition', `El cliente ${change.clientId} ya no existe. No se aplicó el lote.`)
+        const currentClient = snapshot.data()
+        const currentNit = parseSiigoNit(currentClient.nit || currentClient.numeroIdentificacion || '', currentClient.checkDigit)
+        if (currentNit.identification !== change.expected.identification || currentNit.checkDigit !== change.expected.checkDigit ||
+          String(currentClient.siigo?.customerId || '') !== change.expected.siigoCustomerId ||
+          String(currentClient.siigo?.identification || '') !== change.expected.siigoIdentification) {
+          throw new HttpsError('failed-precondition', `El NIT o vínculo Siigo del cliente ${change.clientId} cambió desde la previsualización. Genera una nueva.`)
+        }
+        const data = { ...change.data, updatedAt: admin.firestore.FieldValue.serverTimestamp() }
+        if (data.siigo) {
+          data.siigo = { ...data.siigo, linkedAt: admin.firestore.FieldValue.serverTimestamp() }
+          containsSiigoLink = true
+        }
+        transaction.set(clientRefs[changeIndex], data, { merge: true })
+      }
+      if (containsSiigoLink) transaction.set(db.collection('siigo_portfolio_meta').doc('roster'), {
+        version: admin.firestore.FieldValue.increment(1),
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      }, { merge: true })
+      transaction.update(planRef, { nextChunk: index + 1, status: index + 1 >= totalChunks ? 'completed' : 'applying', updatedAt: admin.firestore.FieldValue.serverTimestamp() })
+      return true
+    })
+    if (!progressed) break
+  }
+
+  await db.runTransaction(async (transaction) => {
+    const current = await transaction.get(planRef)
+    if (!current.exists || current.data().loggedAt || current.data().status !== 'completed') return
+    const resultCounts = { ...current.data().counts, linked: current.data().counts.linked + resolutionCount, ambiguous: Math.max(0, current.data().counts.ambiguous - resolutionCount) }
+    const logRef = db.collection('siigo_bulk_link_logs').doc()
+    transaction.set(logRef, { ...resultCounts, appliedAt: admin.firestore.FieldValue.serverTimestamp(), appliedBy: uid, planId })
+    transaction.update(planRef, { loggedAt: admin.firestore.FieldValue.serverTimestamp(), resultCounts })
+  })
+  const finalPlan = (await planRef.get()).data()
+  if (finalPlan.status === 'completed') {
+    for (const subcollection of ['chunks', 'ambiguous', 'resolved_chunks']) {
+      try {
+        const ref = planRef.collection(subcollection)
+        while (true) {
+          const batchSnapshot = await ref.limit(400).get()
+          if (batchSnapshot.empty) break
+          const batch = db.batch()
+          batchSnapshot.docs.forEach((doc) => batch.delete(doc.ref))
+          await batch.commit()
+        }
+      } catch (error) {
+        logger.warn('Could not clean completed Siigo bulk plan artifacts', { planId, subcollection, reason: error.message })
+      }
+    }
+    await planRef.update({ resolutions: admin.firestore.FieldValue.delete() })
+  }
+  return { applied: finalPlan.status === 'completed', counts: finalPlan.resultCounts || finalPlan.counts, details: [], previewLimit: plan.previewLimit || 200, planId, resumed: Number(plan.nextChunk) > 0 }
+}
+
 async function runSiigoBulkLink({ apply, uid, resolutions = {} }) {
   const siigoCustomers = await buildSiigoBulkLinkPlan()
   const customersByNit = new Map()
@@ -909,6 +1130,8 @@ async function runSiigoBulkLink({ apply, uid, resolutions = {} }) {
           name: Array.isArray(customer.name) ? customer.name.join(' ') : String(customer.name || ''),
           commercialName: String(customer.commercial_name || ''),
           branchOffice: Number(customer.branch_office || 0),
+          identification: normalizeNit(customer.identification),
+          checkDigit: String(customer.check_digit || ''),
         })),
         duplicateClientNames: [],
       })
@@ -936,7 +1159,8 @@ async function runSiigoBulkLink({ apply, uid, resolutions = {} }) {
       appliedBy: uid,
     })
   }
-  return { applied: apply, counts, details, previewLimit: 200 }
+  const planId = apply ? null : await persistSiigoBulkLinkPlan({ uid, counts, changes, clients, details })
+  return { applied: apply, counts, details, previewLimit: 200, ...(planId ? { planId } : {}) }
 }
 
 exports.previewSiigoBulkLink = onCall({ cors: callableCorsOrigins, invoker: 'public', secrets: [siigoUsername, siigoAccessKey], timeoutSeconds: 300, memory: '512MiB' }, async (request) => {
@@ -947,8 +1171,7 @@ exports.previewSiigoBulkLink = onCall({ cors: callableCorsOrigins, invoker: 'pub
 exports.applySiigoBulkLink = onCall({ cors: callableCorsOrigins, invoker: 'public', secrets: [siigoUsername, siigoAccessKey], timeoutSeconds: 300, memory: '512MiB' }, async (request) => {
   await ensureSiigoAccess(request, ['clientes', 'edit'])
   if (request.data?.confirm !== true) throw new HttpsError('failed-precondition', 'Confirma la ejecución del vínculo masivo.')
-  const resolutions = request.data?.resolutions && typeof request.data.resolutions === 'object' ? request.data.resolutions : {}
-  return runSiigoBulkLink({ apply: true, uid: request.auth.uid, resolutions })
+  return applySiigoBulkLinkPlan({ planId: request.data?.planId, uid: request.auth.uid, resolutions: request.data?.resolutions || {} })
 })
 
 exports.getSiigoInvoices = onCall({ cors: callableCorsOrigins, invoker: 'public', secrets: [siigoUsername, siigoAccessKey], timeoutSeconds: 180 }, async (request) => {
@@ -1190,7 +1413,7 @@ exports.getSiigoLinkableVisits = onCall({ cors: callableCorsOrigins, invoker: 'p
   if (!client.data().siigo?.identification) throw new HttpsError('failed-precondition', 'Vincula primero el cliente y la sucursal con Siigo.')
   const pageSize = Math.min(200, Math.max(1, Number(request.data?.pageSize) || 100))
   const cursor = request.data?.startAfterDocId
-  if (cursor !== undefined && (typeof cursor !== 'string' || !cursor || cursor.includes('/') || cursor.length > 1500)) {
+  if (cursor !== undefined && cursor !== null && (typeof cursor !== 'string' || !cursor || cursor.includes('/') || cursor.length > 1500)) {
     throw new HttpsError('invalid-argument', 'El cursor de visitas no es válido.')
   }
   let query = db.collection('visitas')
@@ -1199,6 +1422,7 @@ exports.getSiigoLinkableVisits = onCall({ cors: callableCorsOrigins, invoker: 'p
     .limit(pageSize)
   if (cursor) query = query.startAfter(db.collection('visitas').doc(cursor))
   const snapshot = await query.get()
+  const clientData = client.data()
   const visits = snapshot.docs.flatMap((visitDoc) => {
     const visit = visitDoc.data()
     if (visit.estado_visita !== 'Realizada' || visit.siigoInvoice?.invoiceId) return []
@@ -1208,6 +1432,7 @@ exports.getSiigoLinkableVisits = onCall({ cors: callableCorsOrigins, invoker: 'p
       date: Number.isNaN(date.getTime()) ? '' : date.toISOString(),
       service: String(visit.tipo_visita || visit.tipo_servicio || 'Visita'),
       branch: String(visit.sucursal || visit.ubicacion || 'Sede principal'),
+      branchKey: getLocalVisitBranchKey(visit, clientData),
       value: Number(visit.valor_servicio || 0),
       serviceId: String(visit.serviceId || ''),
     }]
@@ -1221,7 +1446,7 @@ exports.getSiigoLinkableVisits = onCall({ cors: callableCorsOrigins, invoker: 'p
 
 exports.linkSiigoInvoiceToVisits = onCall({ cors: callableCorsOrigins, invoker: 'public', secrets: [siigoUsername, siigoAccessKey] }, async (request) => {
   await ensureSiigoAccess(request, ['clientes', 'view'], ['planeacion', 'edit'])
-  const { clientId, invoiceId, visits } = request.data || {}
+  const { clientId, invoiceId, visits, confirmMultipleBranches } = request.data || {}
   if (typeof clientId !== 'string' || !clientId || clientId.includes('/') || typeof invoiceId !== 'string' || !/^[\da-f-]{36}$/i.test(invoiceId) || !Array.isArray(visits) || !visits.length || visits.length > 100) {
     throw new HttpsError('invalid-argument', 'Selecciona una factura existente y entre 1 y 100 visitas.')
   }
@@ -1239,6 +1464,10 @@ exports.linkSiigoInvoiceToVisits = onCall({ cors: callableCorsOrigins, invoker: 
     throw new HttpsError('failed-precondition', 'La factura de Siigo no corresponde al NIT y la sucursal vinculados.')
   }
   if (invoice.annulled === true) throw new HttpsError('failed-precondition', 'No se puede vincular una factura anulada.')
+
+  const serviceSheet = await db.collection('servicios').where('clientId', '==', clientId).limit(1).get()
+  const services = Array.isArray(serviceSheet.docs[0]?.data()?.services) ? serviceSheet.docs[0].data().services : []
+  const invoiceProductCodes = new Set((Array.isArray(invoice.items) ? invoice.items : []).map((item) => String(item.code || '').trim()).filter(Boolean))
 
   const normalizedVisits = visits.map((item) => ({
     visitId: typeof item?.visitId === 'string' ? item.visitId : '',
@@ -1259,6 +1488,7 @@ exports.linkSiigoInvoiceToVisits = onCall({ cors: callableCorsOrigins, invoker: 
     if (existingLink.exists && existingLink.data().clientId !== clientId) {
       throw new HttpsError('failed-precondition', 'Esta factura ya está vinculada a otro cliente en SisFumi.')
     }
+    const selectedBranchKeys = new Set()
     for (let index = 0; index < visitSnaps.length; index++) {
       const visitSnap = visitSnaps[index]
       if (!visitSnap.exists || visitSnap.data().id_cliente !== clientId || visitSnap.data().estado_visita !== 'Realizada') {
@@ -1268,6 +1498,19 @@ exports.linkSiigoInvoiceToVisits = onCall({ cors: callableCorsOrigins, invoker: 
       if (currentInvoiceId && currentInvoiceId !== invoiceId) {
         throw new HttpsError('failed-precondition', 'Una de las visitas ya está vinculada a otra factura de Siigo.')
       }
+      const visit = visitSnap.data()
+      const branchKey = getLocalVisitBranchKey(visit, client)
+      selectedBranchKeys.add(branchKey)
+      const expectedBranch = getLocalVisitBranchKey(visit, client, true)
+      if (!expectedBranch) throw new HttpsError('failed-precondition', 'La sede guardada en una visita ya no coincide con las sucursales actuales del cliente.')
+      const service = services.find((item) => item.id === visit.serviceId) || services.find((item) => item.tipo_servicio === (visit.tipo_visita || visit.tipo_servicio))
+      const expectedCode = String(service?.siigoProductCode || '').trim()
+      if (!normalizedVisits[index].includedInInvoice && expectedCode && !invoiceProductCodes.has(expectedCode)) {
+        throw new HttpsError('failed-precondition', `La factura no contiene el código Siigo ${expectedCode} del servicio "${service.tipo_servicio}". Si la visita es refuerzo sin cobro aparte, márcala como incluida.`)
+      }
+    }
+    if (selectedBranchKeys.size > 1 && confirmMultipleBranches !== true) {
+      throw new HttpsError('failed-precondition', 'Confirma que la factura agrupa visitas de varias sedes del cliente.')
     }
 
     const previous = existingLink.exists ? existingLink.data() : {}
@@ -1289,6 +1532,7 @@ exports.linkSiigoInvoiceToVisits = onCall({ cors: callableCorsOrigins, invoker: 
           invoiceDate: invoice.date || '',
           invoiceTotal: Number(invoice.total || 0),
           includedInInvoice: selection.includedInInvoice,
+          localBranch: String(visitSnaps[index].data().sucursal || visitSnaps[index].data().ubicacion || 'Principal'),
           linkedAt: stamp,
           linkedBy: request.auth.uid,
         },
@@ -1308,6 +1552,7 @@ exports.linkSiigoInvoiceToVisits = onCall({ cors: callableCorsOrigins, invoker: 
       visitIds: Array.from(allVisitIds),
       includedVisitIds: Array.from(previousIncluded),
       billableVisitIds: Array.from(previousBillable),
+      localBranches: Array.from(new Set([...(previous.localBranches || []), ...selectedBranchKeys])),
       linkedAt: previous.linkedAt || stamp,
       linkedBy: previous.linkedBy || request.auth.uid,
       updatedAt: stamp,
@@ -6739,11 +6984,16 @@ exports.getAnnualBillingReport = protectedCall('reportes', 'view',
           invoiceTotal: Number(invoice.invoiceTotal || 0),
           linkedVisits: 0,
           includedVisits: 0,
+          localBranches: [],
         }
         row.linkedVisits++
         if (invoice.includedInInvoice === true) row.includedVisits++
+        const localBranch = String(invoice.localBranch || 'Principal')
+        if (!row.localBranches.includes(localBranch)) row.localBranches.push(localBranch)
         siigoInvoices.set(invoice.invoiceId, row)
       }
+      const siigoInvoiceRows = [...siigoInvoices.values()].sort((a, b) => b.invoiceDate.localeCompare(a.invoiceDate))
+      const issuedInYear = siigoInvoiceRows.filter((invoice) => String(invoice.invoiceDate || '').slice(0, 4) === String(year))
       const siigoReconciliation = {
         linkedClientsWithCompletedVisits: siigoClientIds.size,
         completedVisits: siigoCompletedVisits,
@@ -6752,8 +7002,10 @@ exports.getAnnualBillingReport = protectedCall('reportes', 'view',
         includedVisits: siigoIncludedVisits,
         invoiceCount: siigoInvoices.size,
         linkedInvoiceValue: [...siigoInvoices.values()].reduce((sum, invoice) => sum + invoice.invoiceTotal, 0),
+        issuedInYearCount: issuedInYear.length,
+        issuedInYearValue: issuedInYear.reduce((sum, invoice) => sum + invoice.invoiceTotal, 0),
         monthly: siigoMonthly,
-        invoices: [...siigoInvoices.values()].sort((a, b) => b.invoiceDate.localeCompare(a.invoiceDate)).slice(0, 500),
+        invoices: siigoInvoiceRows,
       }
 
       const ranked = (map) => [...map.values()].sort((a,b) => b.visits - a.visits || a.label.localeCompare(b.label, 'es'))
@@ -7523,6 +7775,7 @@ exports.saveServiceSheet = protectedCall('servicios', 'view',
       'https://controltotalyph.com',
       'https://www.controltotalyph.com',
     ],
+    secrets: [siigoUsername, siigoAccessKey],
     // ✅ minInstances retirado temporalmente: cuota de CPU regional agotada.
   },
   async (request, restrictions) => {
@@ -7563,6 +7816,33 @@ exports.saveServiceSheet = protectedCall('servicios', 'view',
       .get()
     const existingSheet = existingSnapshot.docs[0]?.data()
     const existingServices = Array.isArray(existingSheet?.services) ? existingSheet.services : []
+    const validatedSiigoProducts = new Map()
+    for (const [index, service] of sheetData.services.entries()) {
+      const code = String(service.siigoProductCode || '').trim()
+      if (!code) continue
+      const serviceId = service.id || `${sheetData.clientId}-service-${index + 1}`
+      const previous = existingServices.find((item, storedIndex) =>
+        (item.id || `${sheetData.clientId}-service-${storedIndex + 1}`) === serviceId ||
+        item.tipo_servicio === service.tipo_servicio,
+      )
+      const productChanged = code !== String(previous?.siigoProductCode || '').trim() ||
+        String(service.siigoProductId || '') !== String(previous?.siigoProductId || '')
+      if (!productChanged) continue
+      ensureModuleAccess(restrictions, 'servicios', previous ? 'edit' : 'create')
+      if (!canSetPrice) throw new HttpsError('permission-denied', 'No tienes permiso para cambiar el producto facturable de Siigo.')
+      const params = new URLSearchParams({ code, page: '1', page_size: '20' })
+      const response = await siigoRequest(`/products?${params}`)
+      const data = await response.json()
+      const product = (data.results || []).find((item) => item.code === code && item.active !== false)
+      if (!product || (service.siigoProductId && product.id !== service.siigoProductId)) {
+        throw new HttpsError('failed-precondition', `El código ${code} no corresponde a un producto o servicio activo de Siigo. Valídalo de nuevo antes de guardar.`)
+      }
+      validatedSiigoProducts.set(index, {
+        siigoProductCode: product.code,
+        siigoProductId: product.id,
+        siigoProductName: product.name || '',
+      })
+    }
     const allowedBranchNames = new Set([
       'Principal',
       ...(Array.isArray(authorizedClient.data.sucursales)
@@ -7596,6 +7876,8 @@ exports.saveServiceSheet = protectedCall('servicios', 'view',
         (item) =>
           (item.id && item.id === serviceId) || item.tipo_servicio === service.tipo_servicio,
       )
+      const validatedProduct = validatedSiigoProducts.get(index)
+      if (validatedProduct) Object.assign(service, validatedProduct)
       if (!canSetPrice) {
         const productFields = ['siigoProductCode', 'siigoProductId', 'siigoProductName']
         const changedSiigoProduct = productFields.some((key) =>

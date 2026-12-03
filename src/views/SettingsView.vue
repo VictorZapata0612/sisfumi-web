@@ -59,10 +59,11 @@ const siigoStatusBusy = ref(false)
 const siigoStatusError = ref('')
 interface SiigoBulkResult {
   applied: boolean
+  planId?: string
   counts: { total: number; normalizedNits: number; linked: number; alreadyLinked: number; ambiguous: number; duplicateSisfumi: number; notFound: number; invalidNit: number; inactive: number }
   details: {
     clientId: string; clientName: string; nit: string; checkDigit: string; status: string; branchOffices: number[]
-    candidates?: { id: string; name: string; commercialName: string; branchOffice: number }[]
+    candidates?: { id: string; name: string; commercialName: string; branchOffice: number; identification?: string; checkDigit?: string }[]
     duplicateClientNames?: string[]
   }[]
   previewLimit: number
@@ -207,8 +208,9 @@ async function applySiigoBulkLink() {
   siigoBulkBusy.value = true
   siigoBulkError.value = ''
   try {
-    const call = httpsCallable<{ confirm: boolean; resolutions: Record<string, string> }, SiigoBulkResult>(functions, 'applySiigoBulkLink')
-    siigoBulkResult.value = (await call({ confirm: true, resolutions: siigoBulkResolutions.value })).data
+    const call = httpsCallable<{ confirm: boolean; planId?: string; resolutions: Record<string, string> }, SiigoBulkResult>(functions, 'applySiigoBulkLink')
+    const result = (await call({ confirm: true, planId: siigoBulkResult.value.planId, resolutions: siigoBulkResolutions.value })).data
+    siigoBulkResult.value = { ...siigoBulkResult.value, ...result, details: siigoBulkResult.value.details }
     showToast({ title: 'Proceso masivo completado', message: `${siigoBulkResult.value.counts.normalizedNits} NIT normalizados · ${siigoBulkResult.value.counts.linked} vínculos creados.`, type: 'success' })
   } catch (error) {
     siigoBulkError.value = error instanceof Error ? error.message : 'No se pudo completar la vinculación masiva.'
@@ -703,7 +705,7 @@ const exportLogsToExcel = () => {
         <section class="space-y-4 rounded-xl border border-[var(--shell-border)] p-4" aria-labelledby="siigo-bulk-title">
           <div>
             <h3 id="siigo-bulk-title" class="font-bold">Normalizar NIT y vincular clientes en lote</h3>
-            <p class="settings-muted mt-1 text-sm">Separa el dígito de verificación (ej. 900410413-2 → NIT 900410413, dígito 2) y vincula automáticamente solo si existe una única coincidencia exacta de NIT, dígito y sucursal en Siigo. Las sucursales ambiguas quedan para revisión manual.</p>
+            <p class="settings-muted mt-1 text-sm">Separa el dígito de verificación (ej. 900410413-2 → NIT 900410413, dígito 2) y vincula automáticamente solo si existe una única coincidencia exacta de NIT, dígito y sucursal en Siigo. Las sucursales ambiguas quedan para revisión manual. La previsualización fija el plan por 24 horas; si la aplicación se interrumpe, vuelve a pulsar el botón para continuar los lotes pendientes.</p>
           </div>
           <div class="flex flex-wrap gap-2">
             <button type="button" class="btn btn-secondary" :disabled="siigoBulkBusy" @click="previewSiigoBulkLink">

@@ -77,6 +77,7 @@ export interface SiigoLinkableVisit {
   date: string
   service: string
   branch: string
+  branchKey?: string
   value: number
   serviceId: string
 }
@@ -464,16 +465,21 @@ export const usePlanningStore = defineStore('planning', () => {
       { clientId: string; startAfterDocId?: string; pageSize: number },
       SiigoLinkableVisitPage
     >(functions, 'getSiigoLinkableVisits')
-    const { data } = await callWithRetry(() => getVisits({ clientId, startAfterDocId: startAfterDocId || undefined, pageSize: 100 }))
+    const payload = {
+      clientId,
+      pageSize: 100,
+      ...(startAfterDocId ? { startAfterDocId } : {}),
+    }
+    const { data } = await callWithRetry(() => getVisits(payload))
     return { ...data, visits: data.visits || [] }
   }
 
-  async function linkSiigoInvoiceToVisits(clientId: string, invoiceId: string, visits: SiigoVisitInvoiceSelection[]) {
+  async function linkSiigoInvoiceToVisits(clientId: string, invoiceId: string, visits: SiigoVisitInvoiceSelection[], confirmMultipleBranches = false) {
     const linkInvoice = httpsCallable<
-      { clientId: string; invoiceId: string; visits: SiigoVisitInvoiceSelection[] },
+      { clientId: string; invoiceId: string; visits: SiigoVisitInvoiceSelection[]; confirmMultipleBranches: boolean },
       { success: boolean; invoiceName: string; linkedVisits: number }
     >(functions, 'linkSiigoInvoiceToVisits')
-    const { data } = await callWithRetry(() => linkInvoice({ clientId, invoiceId, visits }))
+    const { data } = await callWithRetry(() => linkInvoice({ clientId, invoiceId, visits, confirmMultipleBranches }))
     return data
   }
 
