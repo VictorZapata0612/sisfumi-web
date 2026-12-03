@@ -656,6 +656,45 @@ async function ensureSiigoAccess(request, ...checks) {
   for (const [module, action] of checks) ensureModuleAccess(restrictions, module, action)
 }
 
+async function acquireSiigoPortfolioLock(lockRef) {
+  const owner = `${Date.now()}_${Math.random().toString(36).slice(2)}`
+  const deadline = Date.now() + 175_000
+  let waited = false
+  while (Date.now() < deadline) {
+    const now = Date.now()
+    const result = await db.runTransaction(async (transaction) => {
+      const snapshot = await transaction.get(lockRef)
+      const lock = snapshot.data() || {}
+      const leaseUntil = Number(lock.leaseUntil) || 0
+      const nextAllowedAt = Number(lock.nextAllowedAt) || 0
+      if ((lock.owner && leaseUntil > now) || nextAllowedAt > now) {
+        return { acquired: false, waitMs: Math.max(200, Math.min(1000, Math.max(leaseUntil, nextAllowedAt) - now)) }
+      }
+      transaction.set(lockRef, {
+        owner,
+        leaseUntil: now + 190_000,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      }, { merge: true })
+      return { acquired: true }
+    })
+    if (result.acquired) return { owner, waited }
+    waited = true
+    await new Promise((resolve) => setTimeout(resolve, result.waitMs))
+  }
+  throw new HttpsError('deadline-exceeded', 'La cartera de Siigo sigue actualizándose. Vuelve a intentarlo en unos segundos.')
+}
+
+async function releaseSiigoPortfolioLock(lockRef, owner, nextAllowedAt) {
+  await db.runTransaction(async (transaction) => {
+    const snapshot = await transaction.get(lockRef)
+    if (snapshot.data()?.owner !== owner) return
+    transaction.set(lockRef, {
+      owner: '', leaseUntil: 0, nextAllowedAt,
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    }, { merge: true })
+  })
+}
+
 function siigoToday() {
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'America/Bogota', year: 'numeric', month: '2-digit', day: '2-digit',
@@ -723,6 +762,7 @@ exports.linkSiigoCustomer = onCall({ cors: callableCorsOrigins, invoker: 'public
     throw new HttpsError('failed-precondition', 'El tercero activo de Siigo no coincide con el NIT y la sucursal seleccionados.')
   }
   const clientRef = db.collection('clientes').doc(clientId)
+  const rosterVersionRef = db.collection('siigo_portfolio_meta').doc('roster')
   await db.runTransaction(async (transaction) => {
     const client = await transaction.get(clientRef)
     if (!client.exists) throw new HttpsError('not-found', 'No se encontró el cliente de SisFumi.')
@@ -735,6 +775,10 @@ exports.linkSiigoCustomer = onCall({ cors: callableCorsOrigins, invoker: 'public
       branchOffice: Number(remote.branch_office ?? 0),
       linkedAt: admin.firestore.FieldValue.serverTimestamp(), linkedBy: request.auth.uid,
     } })
+    transaction.set(rosterVersionRef, {
+      version: admin.firestore.FieldValue.increment(1),
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    }, { merge: true })
   })
   return { success: true }
 })
@@ -874,8 +918,15 @@ async function runSiigoBulkLink({ apply, uid, resolutions = {} }) {
   if (apply) {
     for (let offset = 0; offset < changes.length; offset += 450) {
       const batch = db.batch()
-      for (const change of changes.slice(offset, offset + 450)) {
+      const chunk = changes.slice(offset, offset + 450)
+      for (const change of chunk) {
         batch.set(change.ref, { ...change.data, updatedAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true })
+      }
+      if (chunk.some((change) => change.data.siigo)) {
+        batch.set(db.collection('siigo_portfolio_meta').doc('roster'), {
+          version: admin.firestore.FieldValue.increment(1),
+          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        }, { merge: true })
       }
       await batch.commit()
     }
@@ -932,7 +983,7 @@ exports.getSiigoInvoices = onCall({ cors: callableCorsOrigins, invoker: 'public'
 
 function toPublicSiigoPortfolioSummary(summary, cached = false) {
   const {
-    allOverdueClients, nextPages, doneCustomers, multiPageCustomerIndexes,
+    allOverdueClients, nextPages, doneCustomers, failedCustomerIndexes, multiPageCustomerIndexes,
     nextAllowedAt, ...publicSummary
   } = summary
   return { ...publicSummary, cached }
@@ -943,23 +994,28 @@ exports.getSiigoPortfolioSummary = onCall({ cors: callableCorsOrigins, invoker: 
   ensureModuleAccess(await getRestrictions(request), 'reportes', 'view')
   const requestedZone = String(request.data?.zone || '').trim()
   if (requestedZone.length > 100) throw new HttpsError('invalid-argument', 'La zona seleccionada no es válida.')
-  const cacheKey = requestedZone ? Buffer.from(requestedZone).toString('base64url') : 'all'
-  // Nueva versión para reemplazar la caché sin paginación de facturas.
-  const cacheRef = db.collection('siigo_portfolio_cache').doc(`v7_${cacheKey}`)
-  const forceRefresh = request.data?.forceRefresh === true
+  const roster = await db.collection('siigo_portfolio_meta').doc('roster').get()
+  const rosterVersion = Number(roster.data()?.version) || 0
+  const scopeKey = Buffer.from(requestedZone || 'Todos').toString('base64url')
+  const cacheRef = db.collection('siigo_portfolio_cache').doc(`v8_${rosterVersion}_${scopeKey}`)
+  const lockRef = db.collection('siigo_portfolio_locks').doc('portfolio')
+  const lease = await acquireSiigoPortfolioLock(lockRef)
+  let usedSiigoRequests = false
+  try {
+  let forceRefresh = request.data?.forceRefresh === true
   let cachedRecord = null
   let cachedSummary = null
-  if (!forceRefresh) {
-    const cached = await cacheRef.get()
-    const fetchedAt = cached.data()?.fetchedAt?.toDate?.()?.getTime?.() || 0
-    cachedRecord = cached.data() || null
-    cachedSummary = cached.data()?.summary || null
-    if (cached.exists && cachedSummary?.complete && Date.now() - fetchedAt < 15 * 60 * 1000) {
-      return toPublicSiigoPortfolioSummary(cachedSummary, true)
-    }
+  const cached = await cacheRef.get()
+  const fetchedAt = cached.data()?.fetchedAt?.toDate?.()?.getTime?.() || 0
+  cachedRecord = cached.data() || null
+  cachedSummary = cached.data()?.summary || null
+  if (lease.waited && !(forceRefresh && cachedSummary?.finished && !cachedSummary.complete)) forceRefresh = false
+  const retryingFailures = forceRefresh && cachedSummary?.finished && !cachedSummary.complete
+  if (!forceRefresh && cached.exists && cachedSummary?.complete && Date.now() - fetchedAt < 15 * 60 * 1000) {
+    return toPublicSiigoPortfolioSummary(cachedSummary, true)
   }
 
-  let customers = !forceRefresh && Array.isArray(cachedRecord?.customers) ? cachedRecord.customers : null
+  let customers = (!forceRefresh || retryingFailures) && Array.isArray(cachedRecord?.customers) ? cachedRecord.customers : null
   if (!customers) {
     const clientDocs = []
     let cursor = null
@@ -999,20 +1055,27 @@ exports.getSiigoPortfolioSummary = onCall({ cors: callableCorsOrigins, invoker: 
   }
 
   const batchSize = 6
-  const continuing = !forceRefresh && cachedSummary?.zone === (requestedZone || 'Todos') && !cachedSummary.complete
+  const continuing = (!forceRefresh || retryingFailures) && cachedSummary?.zone === (requestedZone || 'Todos') && !cachedSummary.complete
   const summary = continuing && cachedSummary
-    ? { ...cachedSummary, topOverdueClients: [...(cachedSummary.topOverdueClients || [])], allOverdueClients: [...(cachedSummary.allOverdueClients || [])], nextPages: [...(cachedSummary.nextPages || [])], doneCustomers: [...(cachedSummary.doneCustomers || [])], multiPageCustomerIndexes: [...(cachedSummary.multiPageCustomerIndexes || [])] }
+    ? { ...cachedSummary, topOverdueClients: [...(cachedSummary.topOverdueClients || [])], allOverdueClients: [...(cachedSummary.allOverdueClients || [])], nextPages: [...(cachedSummary.nextPages || [])], doneCustomers: [...(cachedSummary.doneCustomers || [])], failedCustomerIndexes: [...(cachedSummary.failedCustomerIndexes || [])], multiPageCustomerIndexes: [...(cachedSummary.multiPageCustomerIndexes || [])] }
     : {
       zone: requestedZone || 'Todos', linkedCustomers: customers.length, processedCustomers: 0,
       invoiceCount: 0, openInvoiceCount: 0, overdueInvoiceCount: 0, paidInvoiceCount: 0,
       unknownBalanceInvoiceCount: 0, unknownOverdueInvoiceCount: 0, totalOpenBalance: 0, totalOverdueBalance: 0,
       clientsWithOverdueBalance: 0, topOverdueClients: [], allOverdueClients: [],
-      updatedAt: new Date().toISOString(), cached: false, partial: false, complete: false,
+      updatedAt: new Date().toISOString(), cached: false, partial: false, complete: false, finished: false,
       nextOffset: 0, truncatedCustomers: 0, multiPageCustomers: 0,
-      failedCustomers: 0, nextAllowedAt: 0,
+      failedCustomers: 0, failedCustomerIndexes: [], nextAllowedAt: 0,
       nextPages: Array(customers.length).fill(1), doneCustomers: Array(customers.length).fill(false),
       multiPageCustomerIndexes: [],
     }
+  if (retryingFailures) {
+    summary.failedCustomerIndexes = []
+    summary.failedCustomers = 0
+    summary.finished = false
+    summary.complete = false
+    summary.partial = false
+  }
   summary.linkedCustomers = customers.length
   if (summary.doneCustomers.length !== customers.length) summary.doneCustomers = Array(customers.length).fill(false)
   if (summary.nextPages.length !== customers.length) summary.nextPages = Array(customers.length).fill(1)
@@ -1020,31 +1083,47 @@ exports.getSiigoPortfolioSummary = onCall({ cors: callableCorsOrigins, invoker: 
     await new Promise((resolve) => setTimeout(resolve, Number(summary.nextAllowedAt) - Date.now()))
   }
 
+  const failedIndexes = new Set(summary.failedCustomerIndexes || [])
   const work = summary.doneCustomers
-    .map((done, index) => done ? null : { customer: customers[index], index, page: Number(summary.nextPages[index]) || 1 })
+    .map((done, index) => done || failedIndexes.has(index) ? null : { customer: customers[index], index, page: Number(summary.nextPages[index]) || 1 })
     .filter(Boolean)
     .slice(0, batchSize)
   const today = siigoToday()
-  const responses = await Promise.allSettled(work.map(async (item) => {
-    const params = new URLSearchParams({ customer_identification: item.customer.identification, customer_branch_office: String(item.customer.branchOffice), page: String(item.page), page_size: '100' })
-    const response = await siigoRequest(`/invoices?${params}`)
-    const data = await response.json()
-    return {
-      ...item,
-      invoices: Array.isArray(data.results) ? data.results : [],
-      totalResults: Number.isFinite(Number(data.pagination?.total_results)) ? Number(data.pagination.total_results) : null,
+  usedSiigoRequests = work.length > 0
+  const responses = await Promise.all(work.map(async (item) => {
+    let lastError
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const params = new URLSearchParams({ customer_identification: item.customer.identification, customer_branch_office: String(item.customer.branchOffice), page: String(item.page), page_size: '100' })
+        const response = await siigoRequest(`/invoices?${params}`)
+        const data = await response.json()
+        return {
+          ...item,
+          invoices: Array.isArray(data.results) ? data.results : [],
+          totalResults: Number.isFinite(Number(data.pagination?.total_results)) ? Number(data.pagination.total_results) : null,
+          error: null,
+        }
+      } catch (error) {
+        lastError = error
+        const statusMatch = String(error?.message || '').match(/HTTP (\d{3})/)
+        const status = statusMatch ? Number(statusMatch[1]) : null
+        const retryable = status === 429 || (status !== null && status >= 500) ||
+          (!status && !['permission-denied', 'invalid-argument', 'failed-precondition', 'not-found'].includes(error?.code))
+        if (!retryable || attempt === 2) break
+        await new Promise((resolve) => setTimeout(resolve, 1000 * (2 ** attempt)))
+      }
     }
+    return { ...item, error: lastError || new Error('Fallo al consultar la página de Siigo.') }
   }))
   const allOverdueClients = new Map((summary.allOverdueClients || []).map((client) => [`${client.identification}:${client.branchOffice}`, client]))
   for (let index = 0; index < responses.length; index++) {
     const result = responses[index]
     const item = work[index]
-    if (result.status !== 'fulfilled') {
-      summary.failedCustomers++
-      summary.doneCustomers[item.index] = true
+    if (result.error) {
+      failedIndexes.add(item.index)
       continue
     }
-    const { invoices, totalResults } = result.value
+    const { invoices, totalResults } = result
     const hasMorePages = totalResults === null ? invoices.length === 100 : item.page * 100 < totalResults
     if (item.page > 1 || hasMorePages) summary.multiPageCustomerIndexes.push(item.index)
     for (const invoice of invoices) {
@@ -1085,15 +1164,21 @@ exports.getSiigoPortfolioSummary = onCall({ cors: callableCorsOrigins, invoker: 
   summary.clientsWithOverdueBalance = summary.allOverdueClients.filter((client) => client.overdueBalance > 0).length
   summary.multiPageCustomerIndexes = [...new Set(summary.multiPageCustomerIndexes)]
   summary.multiPageCustomers = summary.multiPageCustomerIndexes.length
-  summary.processedCustomers = summary.doneCustomers.filter(Boolean).length
+  summary.failedCustomerIndexes = [...failedIndexes]
+  summary.failedCustomers = failedIndexes.size
+  summary.processedCustomers = summary.doneCustomers.filter(Boolean).length + failedIndexes.size
   summary.nextOffset = summary.processedCustomers
-  summary.complete = summary.doneCustomers.every(Boolean)
-  summary.partial = !summary.complete || summary.failedCustomers > 0
-  summary.nextAllowedAt = summary.complete ? 0 : Date.now() + 4000
+  summary.finished = summary.doneCustomers.every((done, index) => done || failedIndexes.has(index))
+  summary.complete = summary.finished && failedIndexes.size === 0
+  summary.partial = !summary.complete
+  summary.nextAllowedAt = summary.finished ? 0 : Date.now() + 4000
   summary.topOverdueClients = summary.allOverdueClients.filter((client) => client.overdueBalance > 0).sort((a, b) => b.overdueBalance - a.overdueBalance).slice(0, 10)
   summary.updatedAt = new Date().toISOString()
   await cacheRef.set({ summary, customers, fetchedAt: admin.firestore.FieldValue.serverTimestamp() })
   return toPublicSiigoPortfolioSummary(summary)
+  } finally {
+    await releaseSiigoPortfolioLock(lockRef, lease.owner, usedSiigoRequests ? Date.now() + 4000 : 0)
+  }
 })
 
 exports.getSiigoLinkableVisits = onCall({ cors: callableCorsOrigins, invoker: 'public' }, async (request) => {
@@ -1103,7 +1188,17 @@ exports.getSiigoLinkableVisits = onCall({ cors: callableCorsOrigins, invoker: 'p
   const client = await db.collection('clientes').doc(clientId).get()
   if (!client.exists) throw new HttpsError('not-found', 'No se encontró el cliente de SisFumi.')
   if (!client.data().siigo?.identification) throw new HttpsError('failed-precondition', 'Vincula primero el cliente y la sucursal con Siigo.')
-  const snapshot = await db.collection('visitas').where('id_cliente', '==', clientId).limit(1000).get()
+  const pageSize = Math.min(200, Math.max(1, Number(request.data?.pageSize) || 100))
+  const cursor = request.data?.startAfterDocId
+  if (cursor !== undefined && (typeof cursor !== 'string' || !cursor || cursor.includes('/') || cursor.length > 1500)) {
+    throw new HttpsError('invalid-argument', 'El cursor de visitas no es válido.')
+  }
+  let query = db.collection('visitas')
+    .where('id_cliente', '==', clientId)
+    .orderBy(admin.firestore.FieldPath.documentId())
+    .limit(pageSize)
+  if (cursor) query = query.startAfter(db.collection('visitas').doc(cursor))
+  const snapshot = await query.get()
   const visits = snapshot.docs.flatMap((visitDoc) => {
     const visit = visitDoc.data()
     if (visit.estado_visita !== 'Realizada' || visit.siigoInvoice?.invoiceId) return []
@@ -1117,8 +1212,11 @@ exports.getSiigoLinkableVisits = onCall({ cors: callableCorsOrigins, invoker: 'p
       serviceId: String(visit.serviceId || ''),
     }]
   })
-  visits.sort((a, b) => b.date.localeCompare(a.date))
-  return { visits: visits.slice(0, 500) }
+  return {
+    visits,
+    hasMore: snapshot.size === pageSize,
+    nextCursor: snapshot.docs.at(-1)?.id || null,
+  }
 })
 
 exports.linkSiigoInvoiceToVisits = onCall({ cors: callableCorsOrigins, invoker: 'public', secrets: [siigoUsername, siigoAccessKey] }, async (request) => {

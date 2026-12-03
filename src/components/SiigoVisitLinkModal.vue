@@ -30,9 +30,13 @@ const invoices = ref<SiigoInvoiceOption[]>([])
 const visits = ref<SiigoLinkableVisit[]>([])
 const selectedVisitIds = ref<string[]>([])
 const includedVisitIds = ref<string[]>([])
+const visitsHasMore = ref(false)
+const visitCursor = ref<string | null>(null)
 const loading = ref(false)
+const loadingMoreVisits = ref(false)
 const saving = ref(false)
 const error = ref('')
+const MAX_LINKED_VISITS = 100
 
 const linkedClients = computed(() => props.clients.filter(client => client.siigo?.identification))
 const selectedClient = computed(() => linkedClients.value.find(client => client.id === clientId.value))
@@ -51,6 +55,8 @@ watch(() => props.show, async (show) => {
     clientId.value = ''
     invoiceId.value = ''
     visits.value = []
+    visitsHasMore.value = false
+    visitCursor.value = null
     invoices.value = []
     selectedVisitIds.value = []
     includedVisitIds.value = []
@@ -65,6 +71,8 @@ watch(() => props.show, async (show) => {
 async function loadClientData() {
   invoiceId.value = ''
   visits.value = []
+  visitsHasMore.value = false
+  visitCursor.value = null
   invoices.value = []
   selectedVisitIds.value = []
   includedVisitIds.value = []
@@ -72,11 +80,13 @@ async function loadClientData() {
   if (!clientId.value) return
   loading.value = true
   try {
-    const [visitOptions, invoiceResult] = await Promise.all([
+    const [visitPage, invoiceResult] = await Promise.all([
       planning.fetchSiigoLinkableVisits(clientId.value),
       httpsCallable<{ clientId: string; source: 'planeacion' }, { invoices: SiigoInvoiceOption[] }>(functions, 'getSiigoInvoices', { timeout: 180_000 })({ clientId: clientId.value, source: 'planeacion' }),
     ])
-    visits.value = visitOptions
+    visits.value = visitPage.visits
+    visitsHasMore.value = visitPage.hasMore
+    visitCursor.value = visitPage.nextCursor
     invoices.value = invoiceResult.data.invoices.filter(invoice => !invoice.annulled)
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : 'No se pudieron cargar las facturas y visitas.'
@@ -85,12 +95,38 @@ async function loadClientData() {
   }
 }
 
+async function loadMoreVisits() {
+  if (!clientId.value || !visitsHasMore.value || loadingMoreVisits.value || !visitCursor.value) return
+  loadingMoreVisits.value = true
+  error.value = ''
+  try {
+    const page = await planning.fetchSiigoLinkableVisits(clientId.value, visitCursor.value)
+    const knownIds = new Set(visits.value.map(visit => visit.id))
+    visits.value = [...visits.value, ...page.visits.filter(visit => !knownIds.has(visit.id))]
+    visitsHasMore.value = page.hasMore
+    visitCursor.value = page.nextCursor
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : 'No se pudieron cargar más visitas.'
+  } finally {
+    loadingMoreVisits.value = false
+  }
+}
+
+function selectUpToLimit() {
+  if (selectedCount.value) {
+    selectedVisitIds.value = []
+    includedVisitIds.value = []
+    return
+  }
+  selectedVisitIds.value = visits.value.slice(0, MAX_LINKED_VISITS).map(visit => visit.id)
+}
+
 function close() {
   emit('close')
 }
 
 async function saveLink() {
-  if (!clientId.value || !invoiceId.value || !selectedVisitIds.value.length || saving.value) return
+  if (!clientId.value || !invoiceId.value || !selectedVisitIds.value.length || selectedCount.value > MAX_LINKED_VISITS || saving.value) return
   saving.value = true
   error.value = ''
   try {
@@ -155,14 +191,14 @@ const currency = new Intl.NumberFormat('es-CO', { style: 'currency', currency: '
 
           <section class="overflow-hidden rounded-xl border border-[var(--shell-border)]" aria-label="Visitas realizadas disponibles">
             <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--shell-border)] bg-[var(--shell-input)] px-4 py-3">
-              <div><h3 class="font-bold">Visitas para asociar</h3><p class="text-xs text-[var(--shell-muted)]">{{ selectedCount }} seleccionadas</p></div>
-              <button type="button" class="siigo-link-button text-xs" :disabled="!visits.length" @click="selectedVisitIds = selectedVisitIds.length === visits.length ? [] : visits.map(visit => visit.id)">{{ selectedVisitIds.length === visits.length && visits.length ? 'Quitar selección' : 'Seleccionar todas' }}</button>
+              <div><h3 class="font-bold">Visitas para asociar</h3><p class="text-xs text-[var(--shell-muted)]">{{ selectedCount }} seleccionadas · máximo {{ MAX_LINKED_VISITS }} por vínculo</p></div>
+              <button type="button" class="siigo-link-button text-xs" :disabled="!visits.length" @click="selectUpToLimit">{{ selectedCount ? 'Quitar selección' : `Seleccionar hasta ${MAX_LINKED_VISITS}` }}</button>
             </div>
             <p v-if="!visits.length" class="p-5 text-sm text-[var(--shell-muted)]">No hay visitas realizadas y disponibles para este cliente.</p>
             <ul v-else class="divide-y divide-[var(--shell-border)]">
               <li v-for="visit in visits" :key="visit.id" class="grid gap-2 p-3 sm:grid-cols-[1fr_auto] sm:items-center">
                 <label class="flex min-w-0 items-start gap-3 text-sm">
-                  <input v-model="selectedVisitIds" :value="visit.id" type="checkbox" class="mt-1 accent-red-700" :disabled="saving" />
+                  <input v-model="selectedVisitIds" :value="visit.id" type="checkbox" class="mt-1 accent-red-700" :disabled="saving || (!selectedVisitIds.includes(visit.id) && selectedCount >= MAX_LINKED_VISITS)" />
                   <span class="min-w-0"><strong class="block">{{ visit.service }}</strong><span class="block text-xs text-[var(--shell-muted)]">{{ formatDate(visit.date) }} · {{ visit.branch }}<template v-if="visit.value"> · {{ currency.format(visit.value) }}</template></span>
                     <span v-if="expectedProductCode(visit)" class="mt-1 block text-xs" :class="selectedInvoice?.items?.some(item => item.code === expectedProductCode(visit)) ? 'text-emerald-400' : 'text-amber-400'">
                       Código {{ expectedProductCode(visit) }} · {{ selectedInvoice ? (selectedInvoice.items?.some(item => item.code === expectedProductCode(visit)) ? 'aparece en esta factura' : 'no aparece en esta factura') : 'pendiente de comparar' }}
@@ -175,6 +211,12 @@ const currency = new Intl.NumberFormat('es-CO', { style: 'currency', currency: '
                 </label>
               </li>
             </ul>
+            <div v-if="visitsHasMore" class="border-t border-[var(--shell-border)] p-3 text-center">
+              <button type="button" class="siigo-link-button text-xs" :disabled="loadingMoreVisits || saving" @click="loadMoreVisits">
+                <i v-if="loadingMoreVisits" class="fas fa-spinner fa-spin mr-1" aria-hidden="true"></i>
+                {{ loadingMoreVisits ? 'Cargando visitas…' : 'Cargar más visitas' }}
+              </button>
+            </div>
           </section>
 
           <section v-if="selectedInvoice" class="grid gap-3 rounded-xl border border-[var(--shell-border)] bg-[var(--shell-input)] p-4 sm:grid-cols-[1fr_auto] sm:items-center">
@@ -198,7 +240,7 @@ const currency = new Intl.NumberFormat('es-CO', { style: 'currency', currency: '
 
       <footer class="flex flex-wrap justify-end gap-2 border-t border-[var(--shell-border)] p-4">
         <button type="button" class="siigo-link-button" :disabled="saving" @click="close">Cancelar</button>
-        <button type="submit" class="siigo-link-button primary" :disabled="saving || loading || !clientId || !invoiceId || !selectedCount">
+        <button type="submit" class="siigo-link-button primary" :disabled="saving || loading || !clientId || !invoiceId || !selectedCount || selectedCount > MAX_LINKED_VISITS">
           <i v-if="saving" class="fas fa-spinner fa-spin mr-1" aria-hidden="true"></i>
           {{ saving ? 'Validando y vinculando…' : selectedCount ? `Vincular ${selectedCount} visitas` : 'Vincular visitas' }}
         </button>

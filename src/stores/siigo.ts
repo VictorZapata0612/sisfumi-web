@@ -29,6 +29,7 @@ export interface SiigoPortfolioSummary {
   updatedAt: string
   cached: boolean
   complete: boolean
+  finished: boolean
   nextOffset: number
   partial: boolean
   truncatedCustomers: number
@@ -54,7 +55,7 @@ export const useSiigoStore = defineStore('siigo', () => {
       await pending
       return fetchPortfolio(options)
     }
-    if (!options.forceRefresh && portfolio.value?.zone === scope && portfolioScope === scope && Date.now() - portfolioLoadedAt < 10 * 60 * 1000) return
+    if (!options.forceRefresh && portfolio.value?.complete && portfolio.value?.zone === scope && portfolioScope === scope && Date.now() - portfolioLoadedAt < 10 * 60 * 1000) return
     portfolioLoading.value = true
     portfolioError.value = ''
     activeScope = scope
@@ -67,7 +68,7 @@ export const useSiigoStore = defineStore('siigo', () => {
           result = await call({ zone: zone || undefined, forceRefresh: refresh })
           portfolio.value = result.data
           refresh = false
-        } while (!result.data.complete)
+        } while (!(result.data.finished ?? result.data.complete))
         portfolioScope = scope
         portfolioLoadedAt = Date.now()
       } catch (error) {

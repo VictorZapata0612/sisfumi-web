@@ -381,7 +381,7 @@ async function exportReport(format: 'pdf' | 'xlsx') {
               </table></div>
             </section>
             <p v-if="siigoStore.portfolio.multiPageCustomers" class="border-t border-[var(--shell-border)] px-4 py-2 text-xs muted" role="status">Se incluyeron todas las facturas; {{ siigoStore.portfolio.multiPageCustomers }} vinculaciones requirieron varias páginas de Siigo.</p>
-            <p v-if="siigoStore.portfolio.partial && siigoStore.portfolio.complete" class="border-t border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-900 dark:text-amber-100" role="status">Consulta incompleta: {{ siigoStore.portfolio.failedCustomers }} vinculaciones no respondieron. Pulsa Actualizar para reintentar.</p>
+            <p v-if="siigoStore.portfolio.partial && siigoStore.portfolio.finished" class="border-t border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-900 dark:text-amber-100" role="status">Consulta incompleta: {{ siigoStore.portfolio.failedCustomers }} vinculaciones no respondieron. Pulsa Actualizar para reintentar.</p>
             <p class="muted border-t border-[var(--shell-border)] px-4 py-3 text-xs">Siigo es la fuente del saldo y del estado de pago. La consulta no emite ni modifica facturas.</p>
           </template>
           <p v-else class="muted p-6 text-sm">Genera o actualiza el reporte para consultar la cartera.</p>

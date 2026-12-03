@@ -287,7 +287,7 @@ watch(
           <p v-if="siigoStore.portfolio.multiPageCustomers" class="border-t border-[var(--shell-border)] px-4 py-2 text-xs muted" role="status">
             Se incluyeron todas las facturas; {{ siigoStore.portfolio.multiPageCustomers }} vinculaciones requirieron varias páginas de Siigo.
           </p>
-          <p v-if="siigoStore.portfolio.partial && siigoStore.portfolio.complete" class="border-t border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-800 dark:text-amber-200" role="status">
+          <p v-if="siigoStore.portfolio.partial && siigoStore.portfolio.finished" class="border-t border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-800 dark:text-amber-200" role="status">
             Consulta incompleta: {{ siigoStore.portfolio.failedCustomers }} vinculaciones no respondieron. Pulsa Actualizar para reintentar.
           </p>
         </template>

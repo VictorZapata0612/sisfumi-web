@@ -81,6 +81,12 @@ export interface SiigoLinkableVisit {
   serviceId: string
 }
 
+export interface SiigoLinkableVisitPage {
+  visits: SiigoLinkableVisit[]
+  hasMore: boolean
+  nextCursor: string | null
+}
+
 export interface SiigoInvoiceItem {
   code: string
   description: string
@@ -453,13 +459,13 @@ export const usePlanningStore = defineStore('planning', () => {
     }
   }
 
-  async function fetchSiigoLinkableVisits(clientId: string) {
+  async function fetchSiigoLinkableVisits(clientId: string, startAfterDocId?: string | null) {
     const getVisits = httpsCallable<
-      { clientId: string },
-      { visits: SiigoLinkableVisit[] }
+      { clientId: string; startAfterDocId?: string; pageSize: number },
+      SiigoLinkableVisitPage
     >(functions, 'getSiigoLinkableVisits')
-    const { data } = await callWithRetry(() => getVisits({ clientId }))
-    return data.visits || []
+    const { data } = await callWithRetry(() => getVisits({ clientId, startAfterDocId: startAfterDocId || undefined, pageSize: 100 }))
+    return { ...data, visits: data.visits || [] }
   }
 
   async function linkSiigoInvoiceToVisits(clientId: string, invoiceId: string, visits: SiigoVisitInvoiceSelection[]) {
