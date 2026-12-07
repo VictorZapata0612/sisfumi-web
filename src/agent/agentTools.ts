@@ -63,6 +63,7 @@ type TechnicianProfile = {
 
 export type AgentVisit = {
   id?: string
+  id_cliente?: string
   nombre_cliente?: string
   clientName?: string
   tipo_visita?: string
@@ -73,6 +74,7 @@ export type AgentVisit = {
   zona?: string
   sucursal?: string
   nombre_sucursal?: string
+  branchName?: string
 }
 
 export type AgentTechnician = {
@@ -80,6 +82,13 @@ export type AgentTechnician = {
   nombreCompleto?: string
   nombre?: string
   zona?: string
+}
+
+export type AgentPlanningFilters = {
+  zone?: string
+  technician?: string
+  status?: string
+  branch?: string
 }
 
 const isUnassignedVisit = (visit: AgentVisit) =>
@@ -97,6 +106,13 @@ const getVisitInterval = (visit: AgentVisit) => {
     start,
     end: new Date(start.getTime() + duration * 60 * 1000),
   }
+}
+
+const getBogotaVisitDateKey = (value?: string) => {
+  if (!value) return ''
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return ''
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(date)
 }
 
 const visitsOverlap = (first: AgentVisit, second: AgentVisit) => {
@@ -117,8 +133,15 @@ const formatVisitDate = (value?: string) => {
   }).format(date)
 }
 
-const uniqueVisits = (visits: AgentVisit[]) =>
-  Array.from(new Map(visits.filter((visit) => visit.id).map((visit) => [visit.id, visit])).values())
+const uniqueVisits = (visits: AgentVisit[]) => {
+  const seen = new Set<string>()
+  return visits.filter((visit) => {
+    if (!visit.id) return true
+    if (seen.has(visit.id)) return false
+    seen.add(visit.id)
+    return true
+  })
+}
 
 export function getUnassignedVisitsContext(visits: AgentVisit[]) {
   const unassigned = uniqueVisits(visits)
@@ -188,6 +211,25 @@ export function getTechnicianWorkloadContext(visits: AgentVisit[]) {
   }
 }
 
+export function getVisitPeriodMetrics(visits: AgentVisit[]) {
+  const unique = uniqueVisits(visits)
+  const completed = unique.filter((visit) => /realizada|cumplida/i.test(String(visit.estado_visita || ''))).length
+  const canceled = unique.filter((visit) => /cancelada/i.test(String(visit.estado_visita || ''))).length
+  const active = unique.filter((visit) => isActiveVisit(visit))
+  const unassigned = active.filter(isUnassignedVisit).length
+  const denominator = unique.length - canceled
+  const clients = new Set(unique.map((visit) => visit.id_cliente || visit.nombre_cliente || visit.clientName).filter(Boolean))
+  return {
+    visits: unique.length,
+    completed,
+    pending: active.length,
+    canceled,
+    unassigned,
+    clients: clients.size,
+    completionRate: denominator > 0 ? Math.round((completed / denominator) * 100) : 0,
+  }
+}
+
 export function getAssignmentProposalContext(
     visits: AgentVisit[],
     technicians: AgentTechnician[],
@@ -207,10 +249,27 @@ export function getAssignmentProposalContext(
     })
 
     const proposals = unassigned.slice(0, 20).map((visit) => {
+      const visitDuration = Number(visit.duracion_minutos) > 0 ? Number(visit.duracion_minutos) : 60
+      const visitDateKey = getBogotaVisitDateKey(visit.fecha_visita)
+      const normalizeZone = (value?: string) => String(value || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .trim()
+        .toLocaleLowerCase('es-CO')
       const candidates = technicians
-        .filter((technician) => !visit.zona || !technician.zona || technician.zona === visit.zona)
+        .filter((technician) => !visit.zona || !technician.zona || normalizeZone(technician.zona) === normalizeZone(visit.zona))
         .map((technician) => {
           const name = technician.nombreCompleto || technician.nombre || technician.id || 'Técnico sin nombre'
+          const sameDayVisits = activeVisits.filter((scheduledVisit) =>
+            scheduledVisit.fumigadores_asignados?.includes(name) &&
+            getBogotaVisitDateKey(scheduledVisit.fecha_visita) === visitDateKey,
+          )
+          const minutesAlreadyScheduled = sameDayVisits.reduce(
+            (total, scheduledVisit) => total + (Number(scheduledVisit.duracion_minutos) > 0
+              ? Number(scheduledVisit.duracion_minutos)
+              : 60),
+            0,
+          )
           const conflictingVisits = activeVisits
             .filter(
               (scheduledVisit) =>
@@ -223,6 +282,10 @@ export function getAssignmentProposalContext(
             tecnico: name,
             zona: technician.zona || 'Zona sin dato',
             visitasActivas: workload.get(name) || 0,
+            visitasEseDia: sameDayVisits.length,
+            minutosAgendadosEseDia: minutesAlreadyScheduled,
+            duracionVisitaMinutos: visitDuration,
+            duracionEstimada: Number(visit.duracion_minutos) > 0 ? 'Duración registrada' : '60 min estimados por defecto',
             tieneConflicto: conflictingVisits.length > 0,
             conflictos: conflictingVisits.map((conflictingVisit) => ({
               cliente:
@@ -236,6 +299,12 @@ export function getAssignmentProposalContext(
         .sort((first, second) => {
           if (first.tieneConflicto !== second.tieneConflicto) {
             return first.tieneConflicto ? 1 : -1
+          }
+          if (first.minutosAgendadosEseDia !== second.minutosAgendadosEseDia) {
+            return first.minutosAgendadosEseDia - second.minutosAgendadosEseDia
+          }
+          if (first.visitasEseDia !== second.visitasEseDia) {
+            return first.visitasEseDia - second.visitasEseDia
           }
           return first.visitasActivas - second.visitasActivas
         })
@@ -397,10 +466,17 @@ const getTechnicianContext = async (technician: SearchResult) => {
   }
 }
 
-export async function getAgentEntityContext(question: string) {
+export async function getAgentEntityContext(
+  question: string,
+  entityHint?: { type: 'client' | 'technician'; name: string; summary?: boolean },
+) {
   const hasTechnicianHint = /\btécnic[oa]\b|\btecnico\b|rendimiento|desempeño|carga de/i.test(question)
-  const clientTerm = hasTechnicianHint ? null : extractEntity(question, 'client')
-  const technicianTerm = extractEntity(question, 'technician')
+  const clientTerm = entityHint?.type === 'client'
+    ? entityHint.name
+    : hasTechnicianHint ? null : extractEntity(question, 'client')
+  const technicianTerm = entityHint?.type === 'technician'
+    ? entityHint.name
+    : extractEntity(question, 'technician')
   if (!clientTerm && !technicianTerm) return null
 
   if (clientTerm) {
@@ -430,7 +506,7 @@ export async function getAgentEntityContext(question: string) {
       ),
     }))
 
-    if (isServiceQuestion(question)) {
+    if (isServiceQuestion(question) && !entityHint?.summary) {
       const servicesByBranch = services.reduce<Record<string, typeof services>>((groups, service) => {
         const branches = service.sucursales.length > 0 ? service.sucursales : ['Sin sucursal especificada']
         branches.forEach((branch) => {
@@ -452,7 +528,7 @@ export async function getAgentEntityContext(question: string) {
       }
     }
 
-    if (isVisitQuestion(question)) {
+    if (isVisitQuestion(question) && !entityHint?.summary) {
       return {
         tipo: 'visitas de cliente',
         encontrado: true,
@@ -475,6 +551,7 @@ export async function getAgentEntityContext(question: string) {
         ciudad: profile.client?.ciudad,
         zona: profile.client?.zona,
         estado: profile.client?.estado,
+        sucursales: profile.client?.sucursales || [],
       },
       serviciosContratados: services,
       visitasFuturas: summarizeVisits(profile.upcomingVisits, true),
@@ -547,6 +624,7 @@ const getPlanningDateRange = (question: string) => {
 export async function getPlanningContext(
   question: string,
   resolvedRange?: { startDateISO: string; endDateISO: string } | null,
+  filters: AgentPlanningFilters = {},
 ) {
   if (!isPlanningQuestion(question) && !resolvedRange) {
     return null
@@ -559,6 +637,7 @@ export async function getPlanningContext(
   const result = (await planningFn({
     ...dateRange,
     calendarTargetUid: 'internal',
+    ...(filters.zone ? { zone: filters.zone } : {}),
   })) as {
     data: {
       monthlyVisits?: Array<Record<string, unknown>>
@@ -566,9 +645,42 @@ export async function getPlanningContext(
     }
   }
 
+  const allVisits = (result.data.monthlyVisits || []) as AgentVisit[]
+  const normalize = (value: unknown) => String(value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLocaleLowerCase('es-CO')
+    .trim()
+  const visits = allVisits.filter((visit) => {
+    if (filters.zone && normalize(filters.zone) !== 'todos' && normalize(visit.zona) !== normalize(filters.zone)) return false
+    if (filters.technician) {
+      const assigned = Array.isArray(visit.fumigadores_asignados)
+        ? visit.fumigadores_asignados
+        : visit.fumigadores_asignados ? [visit.fumigadores_asignados] : []
+      if (!assigned.some((name) => normalize(name).includes(normalize(filters.technician)))) return false
+    }
+    if (filters.branch) {
+      const branchNames = [visit.sucursal, visit.nombre_sucursal, visit.branchName]
+      if (!branchNames.some((name) => normalize(name).includes(normalize(filters.branch)))) return false
+    }
+    if (filters.status) {
+      const status = normalize(visit.estado_visita)
+      const requestedStatus = normalize(filters.status)
+      if (requestedStatus === 'pendiente' || requestedStatus === 'pendientes') {
+        if (status.includes('realizada') || status.includes('cancelada')) return false
+      } else if (!status.includes(requestedStatus)) {
+        return false
+      }
+    }
+    return true
+  })
+
   return {
     rango: dateRange,
-    visitas: result.data.monthlyVisits || [],
+    visitas: visits,
+    totalAntesDeFiltros: allVisits.length,
+    total: visits.length,
+    filtrosAplicados: filters,
     técnicos: result.data.technicians || [],
   }
 }

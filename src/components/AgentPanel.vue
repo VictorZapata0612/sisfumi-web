@@ -12,6 +12,7 @@ import {
   getPlanningContext,
   getTechnicianWorkloadContext,
   getUnassignedVisitsContext,
+  getVisitPeriodMetrics,
   isPlanningQuestion,
   isAssignmentProposalQuestion,
   isTechnicianWorkloadQuestion,
@@ -39,14 +40,20 @@ type ChatMessage = {
   sourceLabel?: string
   queriedAt?: string
   resultNote?: string
+  resultKind?: 'fact' | 'calculation' | 'recommendation' | 'mixed' | 'partial' | 'insufficient' | 'guidance'
+  conversationMemory?: { decisions?: string[] }
   structured?: {
-    type: 'visits' | 'services' | 'dashboard' | 'conflicts' | 'unassigned' | 'workload' | 'proposal'
+    type: 'visits' | 'services' | 'client' | 'dashboard' | 'comparison' | 'trend' | 'conflicts' | 'unassigned' | 'workload' | 'proposal'
     subject?: string
     sections?: Array<{ title: string; key?: string; items: Array<Record<string, unknown>> }>
     branches?: Record<string, Array<Record<string, unknown>>>
     kpis?: Array<{ label: string; value: string | number }>
     conflicts?: Array<Record<string, unknown>>
     metrics?: Array<{ label: string; value: string | number }>
+    periodCurrent?: string
+    periodPrevious?: string
+    comparisonRows?: Array<{ label: string; current: string | number; previous: string | number; change: string }>
+    chart?: { title: string; points: Array<{ label: string; value: number; ratio: number }> }
   }
 }
 
@@ -64,9 +71,19 @@ type AssistantIntentName =
   | 'client_services'
   | 'client_visits'
   | 'client_profile'
+  | 'client_summary'
   | 'technician_profile'
+  | 'comparison'
+  | 'trend'
   | 'dashboard'
   | 'general'
+
+type AssistantFilters = {
+  zone?: string
+  technician?: string
+  status?: string
+  branch?: string
+}
 
 type AssistantIntentResult = {
   intent: AssistantIntentName
@@ -75,6 +92,11 @@ type AssistantIntentResult = {
   entityName: string
   dateStart: string | null
   dateEnd: string | null
+  comparisonStartDate: string | null
+  comparisonEndDate: string | null
+  filters: AssistantFilters
+  metric: 'visits' | 'completed' | 'pending' | 'canceled' | 'unassigned' | 'clients' | 'completion' | 'unsupported'
+  periodLabel: string
   needsClarification: boolean
   clarifyingQuestion: string
   generalAnswer: string
@@ -216,6 +238,61 @@ const getRecentConversation = (): AssistantMessage[] =>
       role: message.role,
       content: message.content.slice(0, 400),
     }))
+
+const resultKindLabel = (kind: NonNullable<ChatMessage['resultKind']>) => ({
+  fact: 'Dato de SISFUMI',
+  calculation: 'Cálculo',
+  recommendation: 'Recomendación',
+  mixed: 'Datos y análisis de Gemini',
+  partial: 'Respuesta parcial',
+  insufficient: 'Información insuficiente',
+  guidance: 'Orientación general',
+}[kind])
+
+const resultKindClass = (kind: NonNullable<ChatMessage['resultKind']>) => ({
+  fact: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700',
+  calculation: 'border-blue-500/30 bg-blue-500/10 text-blue-700',
+  recommendation: 'border-violet-500/30 bg-violet-500/10 text-violet-700',
+  mixed: 'border-indigo-500/30 bg-indigo-500/10 text-indigo-700',
+  partial: 'border-amber-500/30 bg-amber-500/10 text-amber-800',
+  insufficient: 'border-rose-500/30 bg-rose-500/10 text-rose-700',
+  guidance: 'border-gray-500/30 bg-gray-500/10 text-gray-600',
+}[kind])
+
+const getConversationSummary = () => {
+  const userIndexes = messages.value
+    .map((message, index) => message.role === 'user' ? index : -1)
+    .filter((index) => index >= 0)
+  if (userIndexes.length <= 6) return ''
+
+  const olderMessages = messages.value.slice(0, userIndexes[userIndexes.length - 6] || 0)
+  const earlierQuestions = olderMessages
+    .filter((message) => message.role === 'user')
+    .slice(-4)
+    .map((message) => message.content.replace(/\s+/g, ' ').trim().slice(0, 140))
+  const earlierResults = olderMessages
+    .filter((message) => message.role === 'assistant' && (message.structured || message.conversationMemory?.decisions?.length))
+    .slice(-6)
+    .map((message) => {
+      const structured = message.structured
+      const details = [
+        message.resultKind ? resultKindLabel(message.resultKind) : '',
+        message.sourceLabel || '',
+        structured?.subject || '',
+        structured?.periodCurrent && structured?.periodPrevious
+          ? `${structured.periodCurrent} frente a ${structured.periodPrevious}`
+          : '',
+        ...(structured?.sections || []).slice(0, 2).map((section) => section.title),
+        ...(message.conversationMemory?.decisions || []).slice(0, 2).map((decision) => `Decisión registrada: ${decision}`),
+      ].filter(Boolean)
+      return details.join(' · ').slice(0, 220)
+    })
+
+  return [
+    earlierQuestions.length ? `Preguntas previas: ${earlierQuestions.join(' | ')}` : '',
+    earlierResults.length ? `Resultados y referencias previas (no son datos operativos actuales): ${earlierResults.join(' | ')}` : '',
+  ].filter(Boolean).join('\n').slice(0, 1200)
+}
 
 const getBogotaDateParts = (date = new Date()) => {
   const parts = new Intl.DateTimeFormat('en-CA', {
@@ -388,13 +465,29 @@ const appendAssistantMessage = async (message: ChatMessage) => {
   const sourceByType: Record<string, string> = {
     visits: 'Planeación · agenda',
     services: 'Clientes y servicios',
+    client: 'Clientes · ficha unificada',
     dashboard: 'Indicadores operativos',
+    comparison: 'Planeación · comparación',
+    trend: 'Planeación · tendencia',
     conflicts: 'Planeación · cruces horarios',
     unassigned: 'Planeación · visitas sin técnico',
     workload: 'Planeación · carga de técnicos',
     proposal: 'Planeación · propuesta de asignación',
   }
-  message.sourceLabel ||= sourceByType[message.structured?.type || ''] || 'Gemini · contexto operativo'
+  const resultKindByType: Record<string, NonNullable<ChatMessage['resultKind']>> = {
+    visits: 'fact',
+    services: 'fact',
+    client: 'fact',
+    dashboard: 'fact',
+    comparison: 'calculation',
+    trend: 'calculation',
+    conflicts: 'calculation',
+    unassigned: 'fact',
+    workload: 'calculation',
+    proposal: 'recommendation',
+  }
+  message.sourceLabel ||= sourceByType[message.structured?.type || ''] || 'Gemini · orientación SISFUMI'
+  message.resultKind ||= resultKindByType[message.structured?.type || ''] || 'guidance'
   message.queriedAt ||= new Date().toISOString()
   messages.value.push(message)
   await saveConversationHistory()
@@ -472,9 +565,13 @@ const confirmAssignments = async () => {
         technician,
       })),
     })) as { data?: { message?: string } }
+    const confirmation = result.data?.message || 'Asignaciones confirmadas correctamente.'
     await appendAssistantMessage({
       role: 'assistant',
-      content: result.data?.message || 'Asignaciones confirmadas correctamente. Te recomiendo recargar la agenda para ver los cambios.',
+      content: confirmation,
+      sourceLabel: 'Planeación · asignación confirmada',
+      resultKind: 'fact',
+      conversationMemory: { decisions: [confirmation.slice(0, 220)] },
     })
     // Limpiamos la selección tras el éxito
     cancelSelection()
@@ -503,13 +600,13 @@ const getOperationalContext = async (question: string, intent: AssistantIntentRe
   const asksWorkload = intent.intent === 'technician_workload' || isTechnicianWorkloadQuestion(question)
   const asksAssignmentProposal = intent.intent === 'assignment_proposal' || isAssignmentProposalQuestion(question)
   const asksConflict = intent.intent === 'planning_conflicts' || /conflict|cruce|solapamiento|choque/i.test(question)
-  const asksEntityByIntent = ['client_services', 'client_visits', 'client_profile', 'technician_profile'].includes(intent.intent)
+  const asksEntityByIntent = ['client_services', 'client_visits', 'client_profile', 'client_summary', 'technician_profile'].includes(intent.intent)
   const asksPlanning =
     asksUnassigned ||
     asksWorkload ||
     asksAssignmentProposal ||
     asksConflict ||
-    intent.intent === 'planning' ||
+    ['planning', 'comparison', 'trend'].includes(intent.intent) ||
     Boolean(intent.dateStart && intent.dateEnd) ||
     /agenda|hoy|mañana|manana|esta semana|próxima semana|proxima semana|este mes|\d{1,2}\s+de\s+/i.test(
       question,
@@ -522,7 +619,18 @@ const getOperationalContext = async (question: string, intent: AssistantIntentRe
       ? 'Consultando entidad autorizada...'
       : 'Consultando indicadores autorizados...'
 
-  const entityContext = asksEntity ? await getAgentEntityContext(question) : null
+  const entityContext = asksEntity
+    ? await getAgentEntityContext(
+      question,
+      intent.entityName && (intent.entityType === 'client' || intent.entityType === 'technician')
+        ? {
+          type: intent.entityType,
+          name: intent.entityName,
+          summary: intent.intent === 'client_summary' || intent.intent === 'client_profile',
+        }
+        : undefined,
+    )
+    : null
   const hasExplicitDateRange =
     Boolean(intent.dateStart && intent.dateEnd) ||
     /hoy|mañana|manana|pasado mañana|pasado manana|esta semana|próxima semana|proxima semana|este mes|\d{1,2}\s+de\s+/i.test(
@@ -535,7 +643,7 @@ const getOperationalContext = async (question: string, intent: AssistantIntentRe
       ? `${question} esta semana`
       : question
   const planningContext = asksPlanning
-    ? await getPlanningContext(planningQuestion, resolvedRange)
+    ? await getPlanningContext(planningQuestion, resolvedRange, intent.filters)
     : null
   const conflictContext = asksConflict
     ? await getPlanningConflictContext(`conflicto de agenda ${question}`, planningContext)
@@ -703,7 +811,11 @@ const formatAssignmentProposal = (operationalContext: unknown): ChatMessage => {
     content: context.totalVisitas
       ? `Preparé propuestas para ${context.totalVisitas} visita${context.totalVisitas === 1 ? '' : 's'} sin técnico. No se ha ejecutado ninguna asignación.`
       : 'No encontré visitas sin técnico para proponer asignaciones.',
-    resultNote: context.limitado ? 'Se muestran propuestas para las primeras 20 visitas.' : undefined,
+    resultKind: context.totalVisitas ? 'recommendation' : 'insufficient',
+    resultNote: [
+      context.limitado ? 'Se muestran propuestas para las primeras 20 visitas.' : '',
+      'La prioridad considera zona, cruces de horario, visitas y minutos ya agendados ese día, y carga activa total. Si falta duración se estiman 60 minutos; no se calculan tiempos de traslado.',
+    ].filter(Boolean).join(' '),
     structured: {
       type: 'proposal',
       sections: (context.propuestas || []).map((proposal, index) => ({
@@ -742,6 +854,8 @@ const formatServicesByBranch = (entityContext: unknown) => {
       role: 'assistant' as const,
       content: `No encontré servicios contratados con una sucursal asociada para ${context.cliente?.nombre || 'este cliente'}.`,
       sourceLabel: 'Clientes y servicios',
+      resultKind: 'insufficient' as const,
+      resultNote: 'La ficha consultada no devolvió servicios asociados a una sucursal.',
     }
   }
 
@@ -782,6 +896,7 @@ const formatDashboard = (operationalContext: unknown, question: string): ChatMes
     role: 'assistant',
     content: requested.length === 1 ? requested[0]!.label : 'Indicadores operativos actualizados',
     sourceLabel: 'Indicadores operativos',
+    resultKind: kpis.some((kpi) => String(kpi.value).includes('Sin dato')) ? 'insufficient' : 'fact',
     structured: { type: 'dashboard', kpis },
   }
 }
@@ -815,6 +930,8 @@ const formatVisits = (entityContext: unknown): ChatMessage => {
   return {
     role: 'assistant',
     content: `Visitas de ${subject}`,
+    sourceLabel: context.tipo === 'visitas de técnico' ? 'Técnicos · historial de visitas' : 'Clientes · visitas',
+    resultKind: 'fact',
     structured: {
       type: 'visits',
       subject,
@@ -849,6 +966,8 @@ const formatPlanning = (
   const context = planningContext as {
     visitas?: Array<Record<string, unknown>>
     rango?: { startDateISO?: string; endDateISO?: string }
+    totalAntesDeFiltros?: number
+    filtrosAplicados?: AssistantFilters
   }
   let allVisits = context.visitas || []
   if (entityName) {
@@ -893,12 +1012,27 @@ const formatPlanning = (
   const rangeLabel = start && end && formatRangeDate(start) && formatRangeDate(end)
     ? ` entre ${formatRangeDate(start)} y ${formatRangeDate(end)}`
     : ''
+  const filterLabels: Record<string, string> = {
+    zone: 'zona',
+    technician: 'técnico',
+    status: 'estado',
+    branch: 'sucursal',
+  }
+  const activeFilters = Object.entries(context.filtrosAplicados || {})
+    .filter(([, value]) => Boolean(value))
+    .map(([key, value]) => `${filterLabels[key] || key}: ${value}`)
+  const filterLabel = activeFilters.length ? ` Filtros aplicados: ${activeFilters.join(' · ')}.` : ''
+  const filteredCount = activeFilters.length && typeof context.totalAntesDeFiltros === 'number' && !context.filtrosAplicados?.zone
+    ? `Mostrando ${visits.length} de ${context.totalAntesDeFiltros} visitas del periodo${rangeLabel}.`
+    : activeFilters.length
+      ? `${visits.length ? `Encontré ${visits.length}` : 'No encontré'} visita${visits.length === 1 ? '' : 's'} que coincida con los filtros${rangeLabel}.`
+      : `${visits.length ? `Encontré ${visits.length}` : 'No encontré'} visita${visits.length === 1 ? '' : 's'} en la agenda${rangeLabel}.`
 
   return {
     role: 'assistant',
-    content: visits.length
-      ? `Encontré ${visits.length} visita${visits.length === 1 ? '' : 's'} en la agenda${rangeLabel}.`
-      : `No encontré visitas en la agenda${rangeLabel}.`,
+    content: `${filteredCount}${filterLabel}`,
+    sourceLabel: 'Planeación · agenda',
+    resultKind: 'fact',
     structured: {
       type: 'visits',
       subject: entityName || 'la agenda solicitada',
@@ -913,6 +1047,213 @@ const formatPlanning = (
           estado: visit.estado_visita || 'Sin estado',
         })),
       }],
+    },
+  }
+}
+
+const formatClientSummary = (entityContext: unknown): ChatMessage => {
+  const context = entityContext as {
+    cliente?: {
+      nombre?: string
+      ciudad?: string
+      zona?: string
+      estado?: string
+      sucursales?: Array<{ nombre?: string }>
+    }
+    serviciosContratados?: Array<{ tipo?: string; frecuencia?: string; estado?: string; sucursales?: string[] }>
+    visitasFuturas?: Array<Record<string, unknown>>
+    visitasVencidas?: Array<Record<string, unknown>>
+    historialPasado?: Array<Record<string, unknown>>
+  }
+  const client = context.cliente || {}
+  const branches = client.sucursales || []
+  const services = context.serviciosContratados || []
+  const activeServices = services.filter((service) => /activo/i.test(String(service.estado || ''))).length
+  const upcoming = context.visitasFuturas || []
+  const overdue = context.visitasVencidas || []
+  const history = context.historialPasado || []
+  const present = (value: unknown) => String(value || 'Sin dato')
+  const serviceItems = services.map((service) => ({
+    primary: present(service.tipo),
+    secondary: `${present(service.frecuencia)} · ${present(service.estado)}`,
+    tertiary: (service.sucursales || []).join(', ') || 'Sin sucursal asociada',
+  }))
+  const visitItems = (items: Array<Record<string, unknown>>) => items.map((visit) => {
+    const date = new Date(String(visit.fecha || ''))
+    const visitDate = Number.isNaN(date.getTime())
+      ? present(visit.fecha)
+      : new Intl.DateTimeFormat('es-CO', {
+        day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit',
+        timeZone: 'America/Bogota',
+      }).format(date)
+    return {
+      primary: present(visit.tipo),
+      secondary: `${visitDate} · ${present(visit.estado)}`,
+      tertiary: `${present(visit.sucursal)}${visit.zona ? ` · ${String(visit.zona)}` : ''}`,
+    }
+  })
+
+  return {
+    role: 'assistant',
+    content: `Ficha unificada del cliente ${client.nombre || 'consultado'}: ${branches.length} sucursal(es), ${services.length} servicio(s) (${activeServices} activo(s)) y ${upcoming.length} visita(s) próxima(s).`,
+    structured: {
+      type: 'client',
+      subject: client.nombre || 'Cliente consultado',
+      metrics: [
+        { label: 'Estado', value: present(client.estado) },
+        { label: 'Zona', value: present(client.zona) },
+        { label: 'Servicios activos', value: activeServices },
+        { label: 'Sucursales', value: branches.length },
+        { label: 'Próximas visitas', value: upcoming.length },
+        { label: 'Pendientes vencidas', value: overdue.length },
+      ],
+      sections: [
+        { title: `Sucursales · ${client.ciudad || 'ciudad sin dato'}`, items: branches.map((branch) => ({ primary: branch.nombre || 'Sucursal sin nombre', secondary: client.ciudad || '', tertiary: client.zona || '' })) },
+        { title: 'Servicios contratados', items: serviceItems },
+        { title: 'Próximas visitas', items: visitItems(upcoming) },
+        { title: 'Visitas pendientes vencidas', items: visitItems(overdue) },
+        { title: 'Historial realizado reciente', items: visitItems(history) },
+      ],
+    },
+  }
+}
+
+const periodLabel = (range: { startDateISO?: string; endDateISO?: string } | null | undefined, fallback: string) => {
+  if (!range?.startDateISO || !range.endDateISO) return fallback
+  const start = new Date(range.startDateISO)
+  const end = new Date(range.endDateISO)
+  end.setUTCDate(end.getUTCDate() - 1)
+  const formatter = new Intl.DateTimeFormat('es-CO', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'America/Bogota' })
+  return `${formatter.format(start)}–${formatter.format(end)}`
+}
+
+const periodMetricValue = (
+  metrics: ReturnType<typeof getVisitPeriodMetrics>,
+  metric: AssistantIntentResult['metric'],
+) => {
+  const values = {
+    visits: metrics.visits,
+    completed: metrics.completed,
+    pending: metrics.pending,
+    canceled: metrics.canceled,
+    unassigned: metrics.unassigned,
+    clients: metrics.clients,
+    completion: metrics.completionRate,
+    unsupported: 0,
+  }
+  return values[metric]
+}
+
+const metricName = (metric: AssistantIntentResult['metric']) => ({
+  visits: 'Visitas',
+  completed: 'Realizadas',
+  pending: 'Pendientes activas',
+  canceled: 'Canceladas',
+  unassigned: 'Sin técnico',
+  clients: 'Clientes con visitas',
+  completion: 'Cumplimiento',
+  unsupported: 'Métrica',
+}[metric])
+
+const formatPeriodComparison = (
+  currentContext: unknown,
+  previousContext: unknown,
+  currentLabel: string,
+  previousLabel: string,
+  metric: AssistantIntentResult['metric'],
+): ChatMessage => {
+  const currentVisits = ((currentContext as { visitas?: AgentVisit[] })?.visitas || [])
+  const previousVisits = ((previousContext as { visitas?: AgentVisit[] })?.visitas || [])
+  const current = getVisitPeriodMetrics(currentVisits)
+  const previous = getVisitPeriodMetrics(previousVisits)
+  const labels: Array<[string, keyof typeof current]> = [
+    ['Visitas', 'visits'],
+    ['Realizadas', 'completed'],
+    ['Pendientes activas', 'pending'],
+    ['Canceladas', 'canceled'],
+    ['Sin técnico', 'unassigned'],
+    ['Clientes atendidos', 'clients'],
+  ]
+  const rows = labels.map(([label, key]) => {
+    const difference = current[key] - previous[key]
+    return {
+      label,
+      current: current[key],
+      previous: previous[key],
+      change: difference === 0 ? 'Sin cambio' : `${difference > 0 ? '+' : ''}${difference}`,
+    }
+  })
+  const selectedCurrent = periodMetricValue(current, metric)
+  const selectedPrevious = periodMetricValue(previous, metric)
+  const change = selectedCurrent - selectedPrevious
+  const changeLabel = metric === 'completion'
+    ? `${change > 0 ? '+' : ''}${change} puntos porcentuales`
+    : `${change > 0 ? '+' : ''}${change}`
+
+  return {
+    role: 'assistant',
+    content: `${metricName(metric)}: ${metric === 'completion' ? `${selectedCurrent}%` : selectedCurrent} en ${currentLabel} frente a ${metric === 'completion' ? `${selectedPrevious}%` : selectedPrevious} en ${previousLabel} (${changeLabel}).`,
+    structured: {
+      type: 'comparison',
+      periodCurrent: currentLabel,
+      periodPrevious: previousLabel,
+      comparisonRows: rows,
+      metrics: [
+        { label: `${metricName(metric)} · ${currentLabel}`, value: metric === 'completion' ? `${selectedCurrent}%` : selectedCurrent },
+        { label: `${metricName(metric)} · ${previousLabel}`, value: metric === 'completion' ? `${selectedPrevious}%` : selectedPrevious },
+        { label: 'Cambio', value: changeLabel },
+        { label: 'Cumplimiento · periodo actual', value: `${current.completionRate}%` },
+        { label: 'Cumplimiento · referencia', value: `${previous.completionRate}%` },
+      ],
+    },
+  }
+}
+
+const formatTrend = (planningContext: unknown, intent: AssistantIntentResult): ChatMessage => {
+  const context = planningContext as { visitas?: AgentVisit[]; rango?: { startDateISO?: string; endDateISO?: string } }
+  const visits = context.visitas || []
+  const start = context.rango?.startDateISO ? new Date(context.rango.startDateISO) : new Date()
+  const end = context.rango?.endDateISO ? new Date(context.rango.endDateISO) : new Date(start.getTime() + 86400000)
+  const duration = Math.max(86400000, end.getTime() - start.getTime())
+  const totalDays = Math.max(1, Math.ceil(duration / 86400000))
+  const bucketCount = Math.min(8, Math.max(2, totalDays > 21 ? 8 : totalDays))
+  const buckets = Array.from({ length: bucketCount }, (_, index) => {
+    const bucketStart = new Date(start.getTime() + duration * index / bucketCount)
+    const bucketEnd = new Date(start.getTime() + duration * (index + 1) / bucketCount)
+    const bucketVisits = visits.filter((visit) => {
+      const date = new Date(String(visit.fecha_visita || ''))
+      return !Number.isNaN(date.getTime()) && date >= bucketStart && date < bucketEnd
+    })
+    return { start: bucketStart, visits: bucketVisits, metrics: getVisitPeriodMetrics(bucketVisits) }
+  })
+  const values = buckets.map((bucket) => periodMetricValue(bucket.metrics, intent.metric))
+  const peakValue = Math.max(0, ...values)
+  const maxValue = Math.max(1, peakValue)
+  const formatter = new Intl.DateTimeFormat('es-CO', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'America/Bogota' })
+  const points = buckets.map((bucket, index) => ({
+    label: formatter.format(bucket.start),
+    value: values[index] || 0,
+    ratio: values[index] ? Math.max(8, Math.round((values[index]! / maxValue) * 100)) : 0,
+  }))
+  const peakIndex = values.indexOf(peakValue)
+  const label = metricName(intent.metric)
+  const totalValue = intent.metric === 'completion'
+    ? getVisitPeriodMetrics(visits).completionRate
+    : values.reduce((sum, value) => sum + value, 0)
+
+  return {
+    role: 'assistant',
+    content: visits.length === 0
+      ? `No hubo registros de ${label.toLocaleLowerCase('es-CO')} para ${intent.periodLabel || periodLabel(context.rango, 'el periodo consultado')}.`
+      : `Tendencia de ${label.toLocaleLowerCase('es-CO')} para ${intent.periodLabel || periodLabel(context.rango, 'el periodo consultado')}: ${intent.metric === 'completion' ? `${totalValue}% de cumplimiento global` : `${totalValue} en total`}. El tramo con mayor valor fue ${points[peakIndex]?.label || 'el periodo'} con ${intent.metric === 'completion' ? `${peakValue}%` : peakValue}.`,
+    structured: {
+      type: 'trend',
+      subject: label,
+      chart: { title: `${label} por tramo`, points },
+      metrics: [
+        { label: intent.metric === 'completion' ? 'Cumplimiento global' : 'Total del periodo', value: intent.metric === 'completion' ? `${totalValue}%` : totalValue },
+        { label: 'Tramos comparados', value: points.length },
+      ],
     },
   }
 }
@@ -932,6 +1273,8 @@ const formatConflicts = (conflictContext: unknown): ChatMessage => {
   return {
     role: 'assistant',
     content: cards.length ? 'Conflictos de agenda detectados' : 'No se detectaron conflictos de agenda',
+    sourceLabel: 'Planeación · cruces horarios',
+    resultKind: 'calculation',
     structured: { type: 'conflicts', conflicts: cards },
   }
 }
@@ -944,6 +1287,9 @@ const inferFallbackIntent = (question: string): AssistantIntentResult => {
   else if (isTechnicianWorkloadQuestion(routingQuestion)) intent = 'technician_workload'
   else if (/conflict|cruce|solapamiento|choque/i.test(routingQuestion)) intent = 'planning_conflicts'
   else if (/servicio|sucursal/i.test(routingQuestion) && /cliente/i.test(routingQuestion)) intent = 'client_services'
+  else if (/resumen|ficha unificada/i.test(routingQuestion) && /cliente/i.test(routingQuestion)) intent = 'client_summary'
+  else if (/compar| frente a |\bvs\.?\b/i.test(routingQuestion)) intent = 'comparison'
+  else if (/tendencia|evoluci[oó]n/i.test(routingQuestion)) intent = 'trend'
   else if (/visitas?/i.test(routingQuestion) && /cliente/i.test(routingQuestion)) intent = 'client_visits'
   else if (/cliente/i.test(routingQuestion)) intent = 'client_profile'
   else if (/técnic|tecnico/i.test(routingQuestion)) intent = 'technician_profile'
@@ -952,15 +1298,37 @@ const inferFallbackIntent = (question: string): AssistantIntentResult => {
 
   return {
     intent,
-    normalizedQuestion: routingQuestion,
+    normalizedQuestion: intent === 'trend' && !/hoy|mañana|manana|esta semana|próxima semana|proxima semana|este mes|\d{1,2}\s+de\s+/i.test(routingQuestion)
+      ? `${routingQuestion} este mes`
+      : routingQuestion,
     entityType: intent === 'technician_profile' || intent === 'technician_workload' ? 'technician' : 'none',
     entityName: '',
     dateStart: null,
     dateEnd: null,
-    needsClarification: false,
-    clarifyingQuestion: '',
+    comparisonStartDate: null,
+    comparisonEndDate: null,
+    filters: {},
+    metric: 'visits',
+    periodLabel: intent === 'trend' && !/hoy|mañana|manana|esta semana|próxima semana|proxima semana|este mes|\d{1,2}\s+de\s+/i.test(routingQuestion)
+      ? 'Este mes'
+      : '',
+    needsClarification: intent === 'comparison',
+    clarifyingQuestion: intent === 'comparison'
+      ? '¿Qué dos periodos quieres comparar? Indica las fechas de inicio y fin de cada uno.'
+      : '',
     generalAnswer: '',
   }
+}
+
+const sourceLabelForOperationalContext = (context: Record<string, unknown>) => {
+  const sources = new Set<string>()
+  const entityType = String((context.entidadConsultada as { tipo?: string } | null)?.tipo || '').toLocaleLowerCase('es-CO')
+  if (/cliente|servicio|sucursal/.test(entityType)) sources.add('Clientes y servicios')
+  if (/técnico|tecnico/.test(entityType)) sources.add('Técnicos')
+  if (/visitas|agenda/.test(entityType) || context.agendaConsultada || context.conflictosAgenda) sources.add('Planeación')
+  if (context.visitasSinTecnico || context.cargaTecnicos || context.propuestaAsignacion) sources.add('Planeación')
+  if (context.indicadores || context.visitasPendientes || context.agendaDeHoy) sources.add('Indicadores')
+  return `Gemini · ${sources.size ? [...sources].join(' + ') : 'orientación general SISFUMI'}`
 }
 
 const sendMessage = async () => {
@@ -970,6 +1338,7 @@ const sendMessage = async () => {
   error.value = ''
   input.value = ''
   const conversationHistory = getRecentConversation()
+  const conversationSummary = getConversationSummary()
   const routingQuestion = getRoutingQuestion(content)
   messages.value.push({ role: 'user', content })
   await saveConversationHistory()
@@ -981,7 +1350,7 @@ const sendMessage = async () => {
     let intent: AssistantIntentResult
     try {
       const classifyIntent = httpsCallable(functions, 'classifyAssistantIntent')
-      const classified = await classifyIntent({ message: content, history: conversationHistory }) as { data?: AssistantIntentResult }
+      const classified = await classifyIntent({ message: content, history: conversationHistory, conversationSummary }) as { data?: AssistantIntentResult }
       if (!classified.data || !classified.data.intent) throw new Error('Clasificación incompleta')
       intent = classified.data
     } catch (classificationError) {
@@ -999,7 +1368,7 @@ const sendMessage = async () => {
           : ''
     const effectiveQuestion = intent.entityName && entityLabel &&
       !normalizedQuestion.toLocaleLowerCase('es-CO').includes(intent.entityName.toLocaleLowerCase('es-CO'))
-      ? `${normalizedQuestion}\n${entityLabel}: ${intent.entityName}`
+      ? `${normalizedQuestion} ${entityLabel} ${intent.entityName}`
       : normalizedQuestion
     if (intent.needsClarification) {
       await appendAssistantMessage({
@@ -1010,7 +1379,12 @@ const sendMessage = async () => {
     }
 
     if (intent.intent === 'general' && intent.generalAnswer?.trim()) {
-      await appendAssistantMessage({ role: 'assistant', content: intent.generalAnswer.trim() })
+      await appendAssistantMessage({
+        role: 'assistant',
+        content: intent.generalAnswer.trim(),
+        sourceLabel: 'Orientación general · Gemini',
+        resultKind: 'guidance',
+      })
       return
     }
 
@@ -1021,7 +1395,13 @@ const sendMessage = async () => {
       }
       : await getOperationalContext(effectiveQuestion, intent)
     const entityContext = operationalContext.entidadConsultada as
-      | { tipo?: string; cliente?: { nombre?: string }; serviciosPorSucursal?: Record<string, Array<{ tipo?: string; frecuencia?: string; estado?: string }>> }
+      | {
+        tipo?: string
+        encontrado?: boolean
+        termino?: string
+        cliente?: { nombre?: string }
+        serviciosPorSucursal?: Record<string, Array<{ tipo?: string; frecuencia?: string; estado?: string }>>
+      }
       | null
 
     if (operationalContext.propuestaAsignacion) {
@@ -1036,6 +1416,53 @@ const sendMessage = async () => {
 
     if (operationalContext.cargaTecnicos) {
       await appendAssistantMessage(formatWorkload(operationalContext.cargaTecnicos))
+      return
+    }
+
+    if (intent.intent === 'client_summary' || (intent.intent === 'client_profile' && intent.entityName)) {
+      if (entityContext?.tipo !== 'cliente' || entityContext.encontrado === false) {
+        await appendAssistantMessage({
+          role: 'assistant',
+          content: `No encontré un cliente que coincida con ${entityContext?.termino || intent.entityName || 'la búsqueda'}. Revisa el nombre e inténtalo de nuevo.`,
+          sourceLabel: 'Clientes · búsqueda autorizada',
+          resultKind: 'insufficient',
+          resultNote: 'No hay una ficha de cliente coincidente en los datos autorizados para tu perfil.',
+        })
+      } else {
+        await appendAssistantMessage(formatClientSummary(entityContext))
+      }
+      return
+    }
+
+    if (intent.intent === 'comparison') {
+      const currentRange = getBogotaDateRange(intent.dateStart, intent.dateEnd)
+      const comparisonRange = getBogotaDateRange(intent.comparisonStartDate, intent.comparisonEndDate)
+      if (!currentRange || !comparisonRange || !operationalContext.agendaConsultada) {
+        throw new Error('No pude resolver los dos periodos para comparar. Indica fechas de inicio y fin para cada periodo.')
+      }
+      loadingStatus.value = 'Consultando el periodo de referencia...'
+      const previousContext = await getPlanningContext(
+        effectiveQuestion,
+        comparisonRange,
+        intent.filters,
+      )
+      const currentLabel = intent.periodLabel || periodLabel(currentRange, 'periodo actual')
+      const previousLabel = periodLabel(comparisonRange, 'periodo de referencia')
+      await appendAssistantMessage(formatPeriodComparison(
+        operationalContext.agendaConsultada,
+        previousContext,
+        currentLabel,
+        previousLabel,
+        intent.metric,
+      ))
+      return
+    }
+
+    if (intent.intent === 'trend') {
+      if (!operationalContext.agendaConsultada) {
+        throw new Error('No pude resolver el periodo para la tendencia. Indica las fechas que quieres consultar.')
+      }
+      await appendAssistantMessage(formatTrend(operationalContext.agendaConsultada, intent))
       return
     }
 
@@ -1087,11 +1514,27 @@ const sendMessage = async () => {
       message: effectiveQuestion,
       context: operationalContext,
       history: conversationHistory.filter((message) => message.role !== 'system'),
-    }) as { data?: { answer?: string } }
+      conversationSummary,
+    }) as { data?: { answer?: string; evidenceStatus?: 'supported' | 'partial' | 'insufficient' } }
     const answer = response.data?.answer?.trim()
     if (!answer) throw new Error('Gemini no devolvió una respuesta.')
 
-    await appendAssistantMessage({ role: 'assistant', content: answer })
+    const evidenceStatus = response.data?.evidenceStatus
+    await appendAssistantMessage({
+      role: 'assistant',
+      content: answer,
+      sourceLabel: sourceLabelForOperationalContext(operationalContext),
+      resultKind: evidenceStatus === 'insufficient'
+        ? 'insufficient'
+        : evidenceStatus === 'partial'
+          ? 'partial'
+          : 'mixed',
+      resultNote: evidenceStatus === 'insufficient'
+        ? 'La respuesta no encontró datos autorizados suficientes para resolver la consulta.'
+        : evidenceStatus === 'partial'
+          ? 'La respuesta cubre únicamente la parte sustentada por el contexto consultado.'
+          : undefined,
+    })
 
   } catch (requestError) {
     console.error('Error conectando con Gemini:', requestError)
@@ -1188,7 +1631,73 @@ const sendMessage = async () => {
       <div v-for="(message, index) in messages" :key="`${message.role}-${index}`"
         class="assistant-message max-w-[min(94%,58rem)] rounded-xl border px-4 py-3 text-sm whitespace-pre-wrap shadow-sm sm:px-5 sm:py-4"
         :class="message.role === 'user' ? 'assistant-user ml-auto border-red-700 bg-red-700 text-white' : 'mr-auto bg-[var(--shell-surface)] text-[var(--shell-text)]'">
-        <template v-if="message.structured?.type === 'visits'">
+        <template v-if="message.structured?.type === 'client'">
+          <p class="mb-3 font-semibold text-white">Ficha del cliente · {{ message.structured.subject }}</p>
+          <div class="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
+            <article v-for="metric in message.structured.metrics" :key="metric.label"
+              class="rounded-md border border-white/10 bg-black/20 p-2">
+              <p class="text-[10px] uppercase tracking-wide text-gray-500">{{ metric.label }}</p>
+              <p class="mt-1 text-sm font-semibold text-white">{{ metric.value }}</p>
+            </article>
+          </div>
+          <section v-for="section in message.structured.sections" :key="section.title" class="mb-3 last:mb-0">
+            <h4 class="mb-2 text-xs font-semibold uppercase tracking-wide text-gray-400">{{ section.title }}</h4>
+            <p v-if="section.items.length === 0" class="text-xs text-gray-500">No hay registros.</p>
+            <article v-for="(item, itemIndex) in section.items" :key="`${section.title}-${itemIndex}`"
+              class="mb-2 rounded-md border border-white/10 bg-black/20 p-2 last:mb-0">
+              <p class="font-medium text-gray-100">{{ item.primary || 'Registro sin dato' }}</p>
+              <p v-if="item.secondary" class="mt-1 text-xs text-gray-400">{{ item.secondary }}</p>
+              <p v-if="item.tertiary" class="mt-1 text-xs text-gray-500">{{ item.tertiary }}</p>
+            </article>
+          </section>
+        </template>
+        <template v-else-if="message.structured?.type === 'comparison'">
+          <p class="mb-3 font-semibold text-white">Comparación de periodos</p>
+          <p class="mb-3 text-xs text-gray-400">{{ message.structured.periodCurrent }} frente a {{ message.structured.periodPrevious }}</p>
+          <div v-if="message.structured.metrics" class="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
+            <article v-for="metric in message.structured.metrics" :key="metric.label"
+              class="rounded-md border border-white/10 bg-black/20 p-2">
+              <p class="text-[10px] uppercase tracking-wide text-gray-500">{{ metric.label }}</p>
+              <p class="mt-1 text-sm font-semibold text-white">{{ metric.value }}</p>
+            </article>
+          </div>
+          <div class="overflow-x-auto rounded-md border border-white/10">
+            <table class="w-full min-w-[26rem] text-left text-xs">
+              <thead class="bg-black/20 text-gray-400">
+                <tr>
+                  <th class="p-2">Indicador</th><th class="p-2">{{ message.structured.periodCurrent }}</th>
+                  <th class="p-2">{{ message.structured.periodPrevious }}</th><th class="p-2">Cambio</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="row in message.structured.comparisonRows" :key="row.label" class="border-t border-white/10 text-gray-200">
+                  <td class="p-2">{{ row.label }}</td><td class="p-2">{{ row.current }}</td>
+                  <td class="p-2">{{ row.previous }}</td><td class="p-2">{{ row.change }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </template>
+        <template v-else-if="message.structured?.type === 'trend'">
+          <p class="mb-1 font-semibold text-white">Tendencia · {{ message.structured.subject }}</p>
+          <p class="mb-4 text-xs text-gray-400">{{ message.structured.chart?.title }}</p>
+          <div class="flex h-36 items-end gap-1 border-b border-white/10 px-1">
+            <div v-for="point in message.structured.chart?.points" :key="point.label"
+              class="flex h-full min-w-0 flex-1 flex-col items-center justify-end gap-1" :title="`${point.label}: ${point.value}`">
+              <span class="text-[10px] text-gray-300">{{ point.value }}</span>
+              <div class="w-full max-w-8 rounded-t bg-red-600/80" :style="{ height: `${point.ratio}%`, minHeight: point.value ? '4px' : '0' }"></div>
+              <span class="w-full truncate text-center text-[9px] text-gray-500">{{ point.label }}</span>
+            </div>
+          </div>
+          <div v-if="message.structured.metrics" class="mt-3 grid grid-cols-2 gap-2">
+            <article v-for="metric in message.structured.metrics" :key="metric.label"
+              class="rounded-md border border-white/10 bg-black/20 p-2">
+              <p class="text-[10px] uppercase tracking-wide text-gray-500">{{ metric.label }}</p>
+              <p class="mt-1 text-sm font-semibold text-white">{{ metric.value }}</p>
+            </article>
+          </div>
+        </template>
+        <template v-else-if="message.structured?.type === 'visits'">
           <p class="mb-3 font-semibold text-white">Visitas de {{ message.structured.subject }}</p>
           <div v-if="message.structured.metrics" class="mb-3 grid grid-cols-3 gap-2">
             <article v-for="metric in message.structured.metrics" :key="metric.label"
@@ -1387,6 +1896,12 @@ const sendMessage = async () => {
                   Zona: {{ candidate.zona || 'Sin zona' }} ·
                   {{ candidate.visitasActivas || 0 }} visita(s) activa(s)
                 </p>
+                <p class="mt-1 text-xs text-gray-400">
+                  Ese día: {{ candidate.visitasEseDia || 0 }} visita(s) ·
+                  {{ candidate.minutosAgendadosEseDia || 0 }} min ya agendados ·
+                  {{ candidate.duracionVisitaMinutos || 60 }} min para esta visita
+                </p>
+                <p class="mt-1 text-[10px] text-gray-500">{{ candidate.duracionEstimada || 'Duración sin dato' }}</p>
                 <p class="mt-1 text-xs" :class="candidate.tieneConflicto ? 'text-red-300' : 'text-emerald-300'">
                   {{ candidate.tieneConflicto ? 'Tiene cruce horario' : 'Sin cruce horario detectado' }}
                 </p>
@@ -1418,6 +1933,7 @@ const sendMessage = async () => {
         </template>
         <template v-else>{{ message.content }}</template>
         <footer v-if="message.role === 'assistant' && message.queriedAt" class="assistant-message-meta mt-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-[var(--shell-border)] pt-2 text-[10px] text-[var(--shell-muted)]">
+          <span v-if="message.resultKind" class="rounded-full border px-2 py-0.5 font-semibold" :class="resultKindClass(message.resultKind)">{{ resultKindLabel(message.resultKind) }}</span>
           <span><i class="fas fa-database mr-1.5"></i>{{ message.sourceLabel }}</span>
           <time :datetime="message.queriedAt">Consultado {{ formatQueryTime(message.queriedAt) }}</time>
           <span v-if="message.resultNote" class="w-full text-amber-700">{{ message.resultNote }}</span>
