@@ -6,8 +6,6 @@ import { useServicesStore } from '@/stores/services'
 import { useAuthStore } from '@/stores/auth'
 import { useSettingsStore } from '@/stores/settings'
 import { useToast } from '@/composables/useToast'
-import { httpsCallable } from 'firebase/functions'
-import { functions } from '@/firebase/config'
 
 const props = defineProps<{
   show: boolean
@@ -48,14 +46,8 @@ const form = ref<Service>({
   },
   estado_servicio: 'Activo',
   sucursales_asignadas: [],
-  siigoProductCode: '',
-  siigoProductId: '',
-  siigoProductName: '',
 })
 const preferredDaysText = ref('')
-const validatingSiigoProduct = ref(false)
-const siigoProductError = ref('')
-const verifiedSiigoProductCode = ref('')
 
 const serviceTypesList = computed(() => {
   const types = settingsStore.businessData?.serviceTypes || []
@@ -81,44 +73,6 @@ const canSetPrice = computed(
     authStore.userRole === 'Jefe' ||
     authStore.userRole === 'Coordinador Nacional'),
 )
-const canManageSiigoProduct = computed(() =>
-  ['Administrador', 'Jefe', 'Coordinador Nacional'].includes(authStore.userRole || ''),
-)
-
-watch(() => form.value.siigoProductCode, (code) => {
-  if (String(code || '').trim() !== verifiedSiigoProductCode.value) {
-    form.value.siigoProductId = ''
-    form.value.siigoProductName = ''
-    siigoProductError.value = ''
-  }
-})
-
-async function validateSiigoProduct() {
-  const code = String(form.value.siigoProductCode || '').trim()
-  if (!code || validatingSiigoProduct.value) return
-  validatingSiigoProduct.value = true
-  siigoProductError.value = ''
-  try {
-    const lookup = httpsCallable<{ code: string }, { id: string; code: string; name: string } | null>(functions, 'searchSiigoProductByCode')
-    const result = await lookup({ code })
-    if (!result.data) {
-      form.value.siigoProductId = ''
-      form.value.siigoProductName = ''
-      verifiedSiigoProductCode.value = ''
-      siigoProductError.value = 'No se encontró un producto o servicio activo con ese código en Siigo.'
-      return
-    }
-    form.value.siigoProductCode = result.data.code
-    form.value.siigoProductId = result.data.id
-    form.value.siigoProductName = result.data.name
-    verifiedSiigoProductCode.value = result.data.code
-  } catch (cause) {
-    siigoProductError.value = cause instanceof Error ? cause.message : 'No se pudo validar el código en Siigo.'
-  } finally {
-    validatingSiigoProduct.value = false
-  }
-}
-
 const isSaving = ref(false)
 const priceInput = ref<HTMLInputElement>()
 const showTooltip = ref(false)
@@ -168,9 +122,6 @@ watch(
 
       if (props.service) {
         form.value = JSON.parse(JSON.stringify(props.service))
-        form.value.siigoProductCode ||= ''
-        form.value.siigoProductId ||= ''
-        form.value.siigoProductName ||= ''
         if (!form.value.recurrence) {
           form.value.recurrence = {
             unit: ['SEMANAL', 'QUINCENAL'].includes(form.value.frecuencia) ? 'WEEK' : 'MONTH',
@@ -212,13 +163,8 @@ watch(
           },
           estado_servicio: 'Activo',
           sucursales_asignadas: [],
-          siigoProductCode: '',
-          siigoProductId: '',
-          siigoProductName: '',
         }
       }
-      verifiedSiigoProductCode.value = form.value.siigoProductId ? form.value.siigoProductCode || '' : ''
-      siigoProductError.value = ''
       preferredDaysText.value = (form.value.recurrence?.preferredDays || []).join(', ')
       if (props.priceMode) void nextTick(() => priceInput.value?.focus())
     }
@@ -445,20 +391,6 @@ const handleSave = async () => {
               <label for="additionalVisitValue" class="form-label">Valor visita adicional</label>
               <input v-model.number="form.billing!.additionalVisitValue" type="number" min="0"
                 id="additionalVisitValue" class="input-field-dark w-full" />
-            </div>
-            <div v-if="canManageSiigoProduct && !priceMode" class="sm:col-span-2 rounded-lg border border-[var(--shell-border)] p-3">
-              <label for="siigoProductCode" class="form-label">Código facturable en Siigo</label>
-              <div class="flex flex-wrap gap-2">
-                <input v-model.trim="form.siigoProductCode" id="siigoProductCode" class="input-field-dark min-w-0 flex-1"
-                  maxlength="30" placeholder="Código del producto o servicio en Siigo" :disabled="validatingSiigoProduct || isSaving" />
-                <button type="button" class="service-form-button" :disabled="!form.siigoProductCode || validatingSiigoProduct || isSaving" @click="validateSiigoProduct">
-                  <i v-if="validatingSiigoProduct" class="fas fa-spinner fa-spin mr-1" aria-hidden="true"></i>
-                  {{ validatingSiigoProduct ? 'Validando…' : 'Validar en Siigo' }}
-                </button>
-              </div>
-              <p v-if="form.siigoProductId" class="mt-1 text-xs text-emerald-400">Validado: {{ form.siigoProductName }} · {{ form.siigoProductCode }}</p>
-              <p v-else class="mt-1 text-xs text-[var(--shell-muted)]">Sirve para comparar las líneas de la factura existente; no genera facturas.</p>
-              <p v-if="siigoProductError" class="mt-1 text-xs text-red-400" role="alert">{{ siigoProductError }}</p>
             </div>
           </div>
         </section>

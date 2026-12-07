@@ -39,9 +39,6 @@ export interface Service {
   sucursales_asignadas: string[]
   needsPriceApproval?: boolean
   requesterUid?: string
-  siigoProductCode?: string
-  siigoProductId?: string
-  siigoProductName?: string
 }
 
 export interface ServiceSheet {

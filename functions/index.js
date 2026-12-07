@@ -776,16 +776,6 @@ exports.searchSiigoCustomers = onCall({ cors: callableCorsOrigins, invoker: 'pub
   }))
 })
 
-exports.searchSiigoProductByCode = onCall({ cors: callableCorsOrigins, invoker: 'public', secrets: [siigoUsername, siigoAccessKey] }, async (request) => {
-  await ensureSiigoAccess(request, ['servicios', 'view'])
-  const code = String(request.data?.code || '').trim()
-  if (!code || code.length > 30 || /\s/.test(code)) throw new HttpsError('invalid-argument', 'Escribe un código de producto o servicio válido.')
-  const response = await siigoRequest(`/products?${new URLSearchParams({ code, page: '1', page_size: '20' })}`)
-  const data = await response.json()
-  const product = (data.results || []).find((item) => item.code === code && item.active !== false)
-  return product ? { id: product.id, code: product.code, name: product.name || '' } : null
-})
-
 exports.linkSiigoCustomer = onCall({ cors: callableCorsOrigins, invoker: 'public', secrets: [siigoUsername, siigoAccessKey] }, async (request) => {
   await ensureSiigoAccess(request, ['clientes', 'edit'])
   const { clientId, siigoCustomerId, identification, branchOffice } = request.data || {}
@@ -1252,7 +1242,6 @@ exports.getSiigoInvoices = onCall({ cors: callableCorsOrigins, invoker: 'public'
       overdueBalance: overdueBalance(invoice, today),
       annulled: invoice.annulled === true,
       dueDates: Array.isArray(invoice.payments) ? invoice.payments.map((payment) => payment.due_date).filter((date) => typeof date === 'string') : [],
-      items: Array.isArray(invoice.items) ? invoice.items.map((item) => ({ code: String(item.code || ''), description: String(item.description || ''), quantity: Number(item.quantity || 0), total: Number(item.total || 0) })) : [],
       customerBranchOffice: invoice.customer?.branch_office ?? link.branchOffice,
       linkedBranches: branchLinks.get(invoice.id) || [],
     })),
@@ -1535,10 +1524,6 @@ exports.linkSiigoInvoiceToVisits = onCall({ cors: callableCorsOrigins, invoker: 
   }
   if (invoice.annulled === true) throw new HttpsError('failed-precondition', 'No se puede vincular una factura anulada.')
 
-  const serviceSheet = await db.collection('servicios').where('clientId', '==', clientId).limit(1).get()
-  const services = Array.isArray(serviceSheet.docs[0]?.data()?.services) ? serviceSheet.docs[0].data().services : []
-  const invoiceProductCodes = new Set((Array.isArray(invoice.items) ? invoice.items : []).map((item) => String(item.code || '').trim()).filter(Boolean))
-
   const normalizedVisits = visits.map((item) => ({
     visitId: typeof item?.visitId === 'string' ? item.visitId : '',
     includedInInvoice: item?.includedInInvoice === true,
@@ -1583,11 +1568,6 @@ exports.linkSiigoInvoiceToVisits = onCall({ cors: callableCorsOrigins, invoker: 
       selectedBranchKeys.add(branchKey)
       const expectedBranch = getLocalVisitBranchKey(visit, client, true)
       if (!expectedBranch) throw new HttpsError('failed-precondition', 'La sede guardada en una visita ya no coincide con las sucursales actuales del cliente.')
-      const service = services.find((item) => item.id === visit.serviceId) || services.find((item) => item.tipo_servicio === (visit.tipo_visita || visit.tipo_servicio))
-      const expectedCode = String(service?.siigoProductCode || '').trim()
-      if (!normalizedVisits[index].includedInInvoice && expectedCode && !invoiceProductCodes.has(expectedCode)) {
-        throw new HttpsError('failed-precondition', `La factura no contiene el código Siigo ${expectedCode} del servicio "${service.tipo_servicio}". Si la visita es refuerzo sin cobro aparte, márcala como incluida.`)
-      }
     }
     const combinedBranchKeys = new Set([...previousBranchKeys, ...selectedBranchKeys])
     const addsNewBranchToInvoice = [...selectedBranchKeys].some((branch) => !previousBranchKeys.has(branch))
@@ -7881,7 +7861,6 @@ exports.saveServiceSheet = protectedCall('servicios', 'view',
       'https://controltotalyph.com',
       'https://www.controltotalyph.com',
     ],
-    secrets: [siigoUsername, siigoAccessKey],
     // ✅ minInstances retirado temporalmente: cuota de CPU regional agotada.
   },
   async (request, restrictions) => {
@@ -7921,35 +7900,16 @@ exports.saveServiceSheet = protectedCall('servicios', 'view',
       .limit(10)
       .get()
     const existingSheet = existingSnapshot.docs[0]?.data()
-    const existingServices = Array.isArray(existingSheet?.services) ? existingSheet.services : []
-    const validatedSiigoProducts = new Map()
-    for (const [index, service] of sheetData.services.entries()) {
-      const code = String(service.siigoProductCode || '').trim()
-      if (!code) continue
-      const serviceId = service.id || `${sheetData.clientId}-service-${index + 1}`
-      const previous = existingServices.find((item, storedIndex) =>
-        (item.id || `${sheetData.clientId}-service-${storedIndex + 1}`) === serviceId ||
-        item.tipo_servicio === service.tipo_servicio,
-      )
-      const productChanged = code !== String(previous?.siigoProductCode || '').trim() ||
-        String(service.siigoProductId || '') !== String(previous?.siigoProductId || '') ||
-        String(service.siigoProductName || '') !== String(previous?.siigoProductName || '')
-      if (!productChanged) continue
-      ensureModuleAccess(restrictions, 'servicios', previous ? 'edit' : 'create')
-      if (!canSetPrice) throw new HttpsError('permission-denied', 'No tienes permiso para cambiar el producto facturable de Siigo.')
-      const params = new URLSearchParams({ code, page: '1', page_size: '20' })
-      const response = await siigoRequest(`/products?${params}`)
-      const data = await response.json()
-      const product = (data.results || []).find((item) => item.code === code && item.active !== false)
-      if (!product || (service.siigoProductId && product.id !== service.siigoProductId)) {
-        throw new HttpsError('failed-precondition', `El código ${code} no corresponde a un producto o servicio activo de Siigo. Valídalo de nuevo antes de guardar.`)
-      }
-      validatedSiigoProducts.set(index, {
-        siigoProductCode: product.code,
-        siigoProductId: product.id,
-        siigoProductName: product.name || '',
-      })
+    const removeLegacySiigoProductFields = (service) => {
+      const cleaned = { ...service }
+      delete cleaned.siigoProductCode
+      delete cleaned.siigoProductId
+      delete cleaned.siigoProductName
+      return cleaned
     }
+    const existingServices = (Array.isArray(existingSheet?.services) ? existingSheet.services : [])
+      .map(removeLegacySiigoProductFields)
+    const submittedServices = sheetData.services.map(removeLegacySiigoProductFields)
     const allowedBranchNames = new Set([
       'Principal',
       ...(Array.isArray(authorizedClient.data.sucursales)
@@ -7960,7 +7920,7 @@ exports.saveServiceSheet = protectedCall('servicios', 'view',
         : []),
     ])
     const seenServiceIds = new Set()
-    const normalizedServices = sheetData.services.map((service, index) => {
+    const normalizedServices = submittedServices.map((service, index) => {
       if (!service.tipo_servicio || !service.frecuencia) {
         throw new HttpsError('invalid-argument', 'Cada servicio requiere tipo y frecuencia.')
       }
@@ -7983,17 +7943,6 @@ exports.saveServiceSheet = protectedCall('servicios', 'view',
         (item) =>
           (item.id && item.id === serviceId) || item.tipo_servicio === service.tipo_servicio,
       )
-      const validatedProduct = validatedSiigoProducts.get(index)
-      if (validatedProduct) Object.assign(service, validatedProduct)
-      if (!canSetPrice) {
-        const productFields = ['siigoProductCode', 'siigoProductId', 'siigoProductName']
-        const changedSiigoProduct = productFields.some((key) =>
-          String(service[key] || '').trim() !== String(previous?.[key] || '').trim(),
-        )
-        if (changedSiigoProduct) {
-          throw new HttpsError('permission-denied', 'No tienes permiso para cambiar el producto facturable de Siigo.')
-        }
-      }
       if (!servicePricingEnabled) {
         const stored = existingServices.find((item, storedIndex) =>
           (item.id || `${sheetData.clientId}-service-${storedIndex + 1}`) === serviceId,

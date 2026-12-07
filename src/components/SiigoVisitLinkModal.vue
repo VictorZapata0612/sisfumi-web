@@ -2,7 +2,7 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { httpsCallable } from 'firebase/functions'
 import { functions } from '@/firebase/config'
-import { usePlanningStore, type Client, type SiigoInvoiceItem, type SiigoLinkableVisit } from '@/stores/planning'
+import { usePlanningStore, type Client, type SiigoLinkableVisit } from '@/stores/planning'
 import { useToast } from '@/composables/useToast'
 import { siigoPaymentStatus } from '@/utils/siigoInvoices'
 import SiigoPaymentBadge from '@/components/SiigoPaymentBadge.vue'
@@ -14,7 +14,6 @@ interface SiigoInvoiceOption {
   total: number
   balance: number | null
   annulled: boolean
-  items: SiigoInvoiceItem[]
   dueDates: string[]
   overdueBalance?: number | null
   linkedBranches?: string[]
@@ -41,7 +40,6 @@ const error = ref('')
 const MAX_LINKED_VISITS = 100
 
 const linkedClients = computed(() => props.clients.filter(client => client.siigo?.identification))
-const selectedClient = computed(() => linkedClients.value.find(client => client.id === clientId.value))
 const selectedInvoice = computed(() => invoices.value.find(invoice => invoice.id === invoiceId.value))
 const selectedCount = computed(() => selectedVisitIds.value.length)
 const selectedBranchKeys = computed(() => [...new Set(visits.value
@@ -55,13 +53,6 @@ const combinedBranchKeys = computed(() => [...new Set([...linkedBranchKeys.value
 const needsMultiBranchConfirmation = computed(() => combinedBranchKeys.value.length > 1 && selectedBranchKeys.value.some(branch => !linkedBranchKeys.value.includes(branch)))
 
 watch([selectedBranchKey, invoiceId], () => { confirmMultipleBranches.value = false })
-
-function expectedProductCode(visit: SiigoLinkableVisit) {
-  const services = selectedClient.value?.serviceSheet?.services || []
-  const service = services.find(item => item.id === visit.serviceId)
-    || services.find(item => item.tipo_servicio === visit.service)
-  return service?.siigoProductCode || ''
-}
 
 watch(() => props.show, async (show) => {
   if (show) {
@@ -217,10 +208,6 @@ const currency = new Intl.NumberFormat('es-CO', { style: 'currency', currency: '
                 <label class="flex min-w-0 items-start gap-3 text-sm">
                   <input v-model="selectedVisitIds" :value="visit.id" type="checkbox" class="mt-1 accent-red-700" :disabled="saving || (!selectedVisitIds.includes(visit.id) && selectedCount >= MAX_LINKED_VISITS)" />
                   <span class="min-w-0"><strong class="block">{{ visit.service }}</strong><span class="block text-xs text-[var(--shell-muted)]">{{ formatDate(visit.date) }} · {{ visit.branch }}<template v-if="visit.value"> · {{ currency.format(visit.value) }}</template></span>
-                    <span v-if="expectedProductCode(visit)" class="mt-1 block text-xs" :class="selectedInvoice?.items?.some(item => item.code === expectedProductCode(visit)) ? 'text-emerald-400' : 'text-amber-400'">
-                      Código {{ expectedProductCode(visit) }} · {{ selectedInvoice ? (selectedInvoice.items?.some(item => item.code === expectedProductCode(visit)) ? 'aparece en esta factura' : 'no aparece en esta factura') : 'pendiente de comparar' }}
-                    </span>
-                    <span v-if="selectedInvoice && expectedProductCode(visit) && !selectedInvoice.items?.some(item => item.code === expectedProductCode(visit)) && !includedVisitIds.includes(visit.id)" class="mt-1 block text-xs text-amber-400">No se vinculará como facturable. Márcala como refuerzo incluido si no tuvo cobro aparte.</span>
                   </span>
                 </label>
                 <label class="flex items-center gap-2 pl-7 text-xs text-[var(--shell-muted)] sm:pl-0">
@@ -239,21 +226,12 @@ const currency = new Intl.NumberFormat('es-CO', { style: 'currency', currency: '
 
           <label v-if="needsMultiBranchConfirmation" class="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm" :class="saving ? 'opacity-60' : ''">
             <input v-model="confirmMultipleBranches" type="checkbox" class="mt-1 accent-amber-600" :disabled="saving" />
-            <span>Confirmo que esta factura agrupa visitas de {{ combinedBranchKeys.length }} sedes de SisFumi ({{ combinedBranchKeys.join(', ') }}), incluidas las que ya estaban vinculadas. El servidor verificará el NIT, la sucursal Siigo y los códigos de producto facturables.</span>
+            <span>Confirmo que esta factura agrupa visitas de {{ combinedBranchKeys.length }} sedes de SisFumi ({{ combinedBranchKeys.join(', ') }}), incluidas las que ya estaban vinculadas. El servidor verificará el NIT, la sucursal Siigo y que las visitas sean elegibles.</span>
           </label>
 
           <section v-if="selectedInvoice" class="grid gap-3 rounded-xl border border-[var(--shell-border)] bg-[var(--shell-input)] p-4 sm:grid-cols-[1fr_auto] sm:items-center">
             <div><div class="flex flex-wrap items-center gap-2"><h3 class="font-bold">{{ selectedInvoice.name }}</h3><SiigoPaymentBadge :status="siigoPaymentStatus(selectedInvoice)" /></div><p class="mt-1 text-xs text-[var(--shell-muted)]">{{ formatDate(selectedInvoice.date) }} · Se comprobarán el NIT y la sucursal antes de guardar la relación.</p></div>
             <dl class="grid grid-cols-2 gap-4 text-right text-xs"><div><dt class="text-[var(--shell-muted)]">Total factura</dt><dd class="mt-1 font-bold">{{ currency.format(selectedInvoice.total || 0) }}</dd></div><div><dt class="text-[var(--shell-muted)]">Saldo Siigo</dt><dd class="mt-1 font-bold">{{ selectedInvoice.balance == null ? 'Sin dato' : currency.format(selectedInvoice.balance) }}</dd></div></dl>
-          </section>
-          <section v-if="selectedInvoice?.items?.length" class="rounded-xl border border-[var(--shell-border)] p-3">
-            <h3 class="text-sm font-bold">Líneas de la factura seleccionada</h3>
-            <ul class="mt-2 max-h-36 space-y-1 overflow-y-auto text-xs text-[var(--shell-muted)]">
-              <li v-for="(item, index) in selectedInvoice.items" :key="`${item.code}:${index}`" class="flex justify-between gap-3">
-                <span><strong>{{ item.code || 'Sin código' }}</strong> · {{ item.description }} × {{ item.quantity }}</span>
-                <span class="shrink-0">{{ currency.format(item.total || 0) }}</span>
-              </li>
-            </ul>
           </section>
         </template>
 

@@ -98,12 +98,10 @@ service cloud.firestore {
 
     match /servicios/{serviceId} {
       allow read: if moduleAllows('servicios', 'view') && (hasGlobalAccess() || isOwnZoneResource());
-      // Service sheets are written through saveServiceSheet, which validates Siigo product fields server-side.
+      // Service sheets are written through saveServiceSheet, which validates permissions server-side.
       allow create: if false;
       allow update: if hasGlobalAccess() && moduleAllows('servicios', 'edit') && moduleAllows('servicios', 'create') && moduleAllows('servicios', 'delete') &&
-        !request.resource.data.diff(resource.data).affectedKeys().hasAny([
-          'services', 'siigoProductCode', 'siigoProductId', 'siigoProductName'
-        ]);
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['services']);
       allow delete: if hasGlobalAccess() && moduleAllows('servicios', 'delete');
     }
 

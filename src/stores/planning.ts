@@ -88,13 +88,6 @@ export interface SiigoLinkableVisitPage {
   nextCursor: string | null
 }
 
-export interface SiigoInvoiceItem {
-  code: string
-  description: string
-  quantity: number
-  total: number
-}
-
 export interface SiigoVisitInvoiceSelection {
   visitId: string
   includedInInvoice: boolean
@@ -112,9 +105,6 @@ export interface Service {
   tipo_servicio: string
   frecuencia: string
   estado_servicio: 'Activo' | 'Inactivo' | 'Completado'
-  siigoProductCode?: string
-  siigoProductId?: string
-  siigoProductName?: string
   sucursales_asignadas?: string[]
   [key: string]: any
 }
