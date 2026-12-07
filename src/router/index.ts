@@ -87,6 +87,12 @@ const router = createRouter({
           component: HomeView,
         },
         {
+          path: 'asistente',
+          name: 'asistente',
+          component: () => import('../views/AssistantView.vue'),
+          meta: { roles: [...ROLE_MATRIX.operational] },
+        },
+        {
           path: 'clientes',
           name: 'clientes',
           component: () => import('../views/ClientsView.vue'),

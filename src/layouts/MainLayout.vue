@@ -5,7 +5,6 @@ import { RouterView, RouterLink, useRoute, useRouter } from 'vue-router'
 
 import NotificationsModal from '@/components/NotificationsModal.vue'
 import AppHeader from '@/components/Header.vue'
-import AgentPanel from '@/components/AgentPanel.vue'
 import { useSettingsStore } from '@/stores/settings'
 import { useAuthStore } from '@/stores/auth'
 import { useNotificationStore } from '@/stores/notifications'
@@ -31,7 +30,6 @@ watch(() => route.fullPath, () => { sidebarOpen.value = false })
 // Nuevo estado para el colapso parcial (solo iconos) en desktop
 const isCollapsed = ref(false)
 const showProfileModal = ref(false)
-const showAgentPanel = ref(false)
 const isOnline = ref(navigator.onLine)
 
 const updateOnlineStatus = () => {
@@ -46,7 +44,6 @@ const handleKeydown = (e: KeyboardEvent) => {
   if (e.key === 'Escape') {
     if (sidebarOpen.value) sidebarOpen.value = false
     if (showProfileModal.value) showProfileModal.value = false
-    if (showAgentPanel.value) showAgentPanel.value = false
   }
 }
 
@@ -71,6 +68,7 @@ const navLinks: NavLink[] = [
   // Ítems de nivel superior
   // Nota: La ruta de inicio es '/dashboard' para coincidir con el router y el menú
   { name: 'Inicio', to: '/dashboard', icon: 'fa-house' }, // Ya es correcto
+  { name: 'Asistente', to: '/dashboard/asistente', icon: 'fa-sparkles', roles: [...ROLE_MATRIX.operational] },
   { name: 'Clientes', to: '/dashboard/clientes', icon: 'fa-users', roles: [...ROLE_MATRIX.operational] },
   { name: 'Servicios', to: '/dashboard/servicios', icon: 'fa-bug', roles: [...ROLE_MATRIX.operational] },
   { name: 'Planeación', to: '/dashboard/planeacion', icon: 'fa-calendar-alt', roles: [...ROLE_MATRIX.operational] },
@@ -110,16 +108,15 @@ const toggleCollapse = () => {
     <ToastContainer />
     <NotificationsModal />
     <ConfirmDialog />
-    <AgentPanel v-if="showAgentPanel" @close="showAgentPanel = false" />
-    <button
-      type="button"
+    <RouterLink
+      v-if="route.name !== 'asistente' && hasAccess([...ROLE_MATRIX.operational])"
+      to="/dashboard/asistente"
       class="fixed bottom-5 right-5 z-50 flex h-12 w-12 items-center justify-center rounded-full bg-red-700 text-white shadow-xl transition hover:scale-105 hover:bg-red-600"
       title="Abrir asistente SISFUMI"
       aria-label="Abrir asistente SISFUMI"
-      @click="showAgentPanel = !showAgentPanel"
     >
       <i class="fas fa-sparkles"></i>
-    </button>
+    </RouterLink>
     <!-- Overlay para cerrar el sidebar en móvil -->
     <div v-if="sidebarOpen" @click="sidebarOpen = false"
       class="fixed inset-0 bg-black/60 z-[35] lg:hidden"></div>

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
+import { useStorage } from '@vueuse/core'
 import { httpsCallable } from 'firebase/functions'
 import { useAuthStore } from '@/stores/auth'
 import { useDashboardStore } from '@/stores/dashboard'
@@ -16,13 +17,27 @@ import {
   isUnassignedVisitsQuestion,
   type AgentVisit,
 } from '@/agent/agentTools'
-import { doc, getDoc, setDoc } from 'firebase/firestore'
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  orderBy,
+  query,
+  setDoc,
+  updateDoc,
+} from 'firebase/firestore'
 import { db } from '@/firebase/config'
 import { onMounted } from 'vue'
 
 type ChatMessage = {
   role: 'user' | 'assistant'
   content: string
+  sourceLabel?: string
+  queriedAt?: string
+  resultNote?: string
   structured?: {
     type: 'visits' | 'services' | 'dashboard' | 'conflicts' | 'unassigned' | 'workload' | 'proposal'
     subject?: string
@@ -39,12 +54,18 @@ type AssistantMessage = {
   content: string
 }
 
-const emit = defineEmits<{
-  close: []
-}>()
+type Conversation = {
+  id: string
+  title: string
+  updatedAt: string
+  messages: ChatMessage[]
+  pinned?: boolean
+  archived?: boolean
+}
 
 const authStore = useAuthStore()
 const dashboardStore = useDashboardStore()
+const theme = useStorage('sisfumi-theme', 'light')
 const input = ref('')
 const isLoading = ref(false)
 const loadingStatus = ref('Preparando la respuesta...')
@@ -56,45 +77,100 @@ const welcomeMessage: ChatMessage = {
     'Hola. Soy el asistente de SISFUMI. Puedo ayudarte a entender la aplicación y analizar los indicadores autorizados de tu operación.',
 }
 const messages = ref<ChatMessage[]>([welcomeMessage])
+const conversations = ref<Conversation[]>([])
+const activeConversationId = ref('')
+const conversationSearch = ref('')
+const conversationFilter = ref<'active' | 'archived'>('active')
+const isHistoryOpen = ref(false)
 const selectedAssignments = ref<Record<string, string>>({})
 const selectedAssignmentLabels = ref<Record<string, string>>({})
 const reviewSelection = ref<Array<{ key: string; visit: string; technician: string }>>([])
 const isConfirmingAssignments = ref(false)
 
-const getSessionRef = () => {
-  if (!authStore.user?.uid) return null
-  return doc(db, 'users', authStore.user.uid, 'agent_session', 'current')
+const getConversationsRef = () => authStore.user?.uid
+  ? collection(db, 'users', authStore.user.uid, 'agent_conversations')
+  : null
+
+const getConversationRef = (conversationId: string) => {
+  const conversationsRef = getConversationsRef()
+  return conversationsRef ? doc(conversationsRef, conversationId) : null
+}
+
+const getLegacySessionRef = () => authStore.user?.uid
+  ? doc(db, 'users', authStore.user.uid, 'agent_session', 'current')
+  : null
+
+const titleFromMessages = (savedMessages: ChatMessage[]) => {
+  const firstQuestion = savedMessages.find((message) => message.role === 'user')?.content
+  return firstQuestion
+    ? firstQuestion.replace(/\s+/g, ' ').trim().slice(0, 48)
+    : 'Nuevo chat'
+}
+
+const sortConversations = () => {
+  conversations.value.sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt.localeCompare(a.updatedAt))
 }
 
 const loadConversationHistory = async () => {
-  const sessionRef = getSessionRef()
-  if (!sessionRef) return
+  const conversationsRef = getConversationsRef()
+  if (!conversationsRef) return
 
   try {
-    const docSnap = await getDoc(sessionRef)
-    if (docSnap.exists() && docSnap.data().messages) {
-      const savedMessages = docSnap.data().messages
-      if (savedMessages.length > 0) {
-        messages.value = savedMessages
-        await scrollToBottom()
+    const conversationQuery = query(conversationsRef, orderBy('updatedAt', 'desc'), limit(100))
+    const snapshot = await getDocs(conversationQuery)
+    conversations.value = snapshot.docs.map((conversationDoc) => ({
+      id: conversationDoc.id,
+      ...conversationDoc.data(),
+    } as Conversation))
+
+    // Migrate the previous single-session chat once, retaining the source document as backup.
+    if (conversations.value.length === 0) {
+      const legacyRef = getLegacySessionRef()
+      const legacySnapshot = legacyRef ? await getDoc(legacyRef) : null
+      const legacyMessages = legacySnapshot?.exists()
+        ? (legacySnapshot.data().messages as ChatMessage[] | undefined)
+        : undefined
+      if (legacyMessages?.length) {
+        const migratedRef = doc(conversationsRef)
+        const migrated: Conversation = {
+          id: migratedRef.id,
+          title: titleFromMessages(legacyMessages),
+          updatedAt: new Date().toISOString(),
+          messages: legacyMessages.slice(-20),
+        }
+        await setDoc(migratedRef, migrated)
+        conversations.value = [migrated]
       }
     }
+
+    sortConversations()
+    if (conversations.value.length > 0) {
+      await selectConversation(conversations.value[0]!.id)
+    } else {
+      await createConversation()
+    }
   } catch (err) {
-    console.error('Error cargando la memoria del asistente:', err)
+    console.error('Error cargando las conversaciones del asistente:', err)
+    error.value = 'No se pudo cargar el historial. Puedes iniciar una conversación nueva.'
   }
 }
 
 const saveConversationHistory = async () => {
-  const sessionRef = getSessionRef()
-  if (!sessionRef) return
+  const conversationRef = getConversationRef(activeConversationId.value)
+  if (!conversationRef) return
 
   try {
-    // Guardamos un máximo de 20 mensajes para mantener la conversación acotada.
     const messagesToSave = messages.value.slice(-20)
-    await setDoc(sessionRef, {
+    const current = conversations.value.find((conversation) => conversation.id === activeConversationId.value)
+    const conversationUpdate = {
+      title: current?.title === 'Nuevo chat' ? titleFromMessages(messagesToSave) : current?.title || titleFromMessages(messagesToSave),
       messages: messagesToSave,
-      updatedAt: new Date().toISOString()
-    }, { merge: true })
+      updatedAt: new Date().toISOString(),
+    }
+    await updateDoc(conversationRef, conversationUpdate)
+    const index = conversations.value.findIndex((conversation) => conversation.id === activeConversationId.value)
+    if (index >= 0) conversations.value[index] = { ...conversations.value[index]!, ...conversationUpdate }
+    sortConversations()
   } catch (err) {
     console.error('Error guardando la memoria del asistente:', err)
   }
@@ -131,15 +207,148 @@ const scrollToBottom = async () => {
   }
 }
 
-const startNewConversation = async () => {
-  if (isLoading.value) return
-  messages.value = [{ ...welcomeMessage }]
+const createConversation = async () => {
+  const conversationsRef = getConversationsRef()
+  if (!conversationsRef) return
+  const conversationRef = doc(conversationsRef)
+  const newConversation: Conversation = {
+    id: conversationRef.id,
+    title: 'Nuevo chat',
+    updatedAt: new Date().toISOString(),
+    messages: [{ ...welcomeMessage }],
+  }
+  await setDoc(conversationRef, newConversation)
+  conversations.value.unshift(newConversation)
+  activeConversationId.value = newConversation.id
+  messages.value = [...newConversation.messages]
   input.value = ''
   error.value = ''
   cancelSelection()
-  await saveConversationHistory() // Borra la memoria en Firestore
+  isHistoryOpen.value = false
   await scrollToBottom()
 }
+
+const selectConversation = async (conversationId: string) => {
+  if (isLoading.value || conversationId === activeConversationId.value) return
+  const conversation = conversations.value.find((item) => item.id === conversationId)
+  if (!conversation) return
+  activeConversationId.value = conversationId
+  messages.value = conversation.messages?.length ? [...conversation.messages] : [{ ...welcomeMessage }]
+  input.value = ''
+  error.value = ''
+  cancelSelection()
+  isHistoryOpen.value = false
+  await scrollToBottom()
+}
+
+const renameConversation = async (conversation: Conversation) => {
+  const title = window.prompt('Nombre de la conversación', conversation.title)?.trim()
+  if (!title || title === conversation.title) return
+  const conversationRef = getConversationRef(conversation.id)
+  if (!conversationRef) return
+  await updateDoc(conversationRef, { title: title.slice(0, 64) })
+  conversation.title = title.slice(0, 64)
+}
+
+const toggleConversationPinned = async (conversation: Conversation) => {
+  const pinned = !conversation.pinned
+  const conversationRef = getConversationRef(conversation.id)
+  if (!conversationRef) return
+  await updateDoc(conversationRef, { pinned })
+  conversation.pinned = pinned
+  sortConversations()
+}
+
+const toggleConversationArchived = async (conversation: Conversation) => {
+  const archived = !conversation.archived
+  const conversationRef = getConversationRef(conversation.id)
+  if (!conversationRef) return
+  await updateDoc(conversationRef, { archived })
+  conversation.archived = archived
+  if (archived && activeConversationId.value === conversation.id) {
+    const nextConversation = visibleConversations.value.find((item) => item.id !== conversation.id)
+    if (nextConversation) await selectConversation(nextConversation.id)
+    else await createConversation()
+  }
+}
+
+const deleteConversation = async (conversation: Conversation) => {
+  if (!window.confirm(`¿Eliminar la conversación “${conversation.title}”? Esta acción no se puede deshacer.`)) return
+  const conversationRef = getConversationRef(conversation.id)
+  if (!conversationRef) return
+  await deleteDoc(conversationRef)
+  conversations.value = conversations.value.filter((item) => item.id !== conversation.id)
+  if (activeConversationId.value === conversation.id) {
+    if (visibleConversations.value.length) await selectConversation(visibleConversations.value[0]!.id)
+    else await createConversation()
+  }
+}
+
+const copyConversation = async () => {
+  const transcript = messages.value.map((message) => `${message.role === 'user' ? 'Tú' : 'SISFUMI'}:\n${message.content}`).join('\n\n')
+  await navigator.clipboard.writeText(transcript)
+}
+
+const exportConversation = () => {
+  const transcript = messages.value.map((message) => `${message.role === 'user' ? 'Tú' : 'SISFUMI'}:\n${message.content}`).join('\n\n')
+  const file = new Blob([transcript], { type: 'text/plain;charset=utf-8' })
+  const url = URL.createObjectURL(file)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = `${(conversations.value.find((item) => item.id === activeConversationId.value)?.title || 'conversacion').replace(/[^\p{L}\p{N}-]+/gu, '-').toLowerCase()}.txt`
+  anchor.click()
+  URL.revokeObjectURL(url)
+}
+
+const visibleConversations = computed(() => {
+  const searchTerm = conversationSearch.value.trim().toLocaleLowerCase('es-CO')
+  return conversations.value.filter((conversation) => {
+    if (Boolean(conversation.archived) !== (conversationFilter.value === 'archived')) return false
+    if (!searchTerm) return true
+    return conversation.title.toLocaleLowerCase('es-CO').includes(searchTerm) ||
+      conversation.messages.some((message) => message.content.toLocaleLowerCase('es-CO').includes(searchTerm))
+  })
+})
+
+const formatConversationDate = (value: string) => new Intl.DateTimeFormat('es-CO', {
+  dateStyle: 'medium',
+  timeZone: 'America/Bogota',
+}).format(new Date(value))
+
+const activeConversation = computed(() => conversations.value.find((item) => item.id === activeConversationId.value))
+
+const askSuggestedQuestion = (question: string) => {
+  input.value = question
+  void sendMessage()
+}
+
+const startNewConversation = async () => {
+  if (isLoading.value) return
+  await createConversation()
+}
+
+const appendAssistantMessage = async (message: ChatMessage) => {
+  const sourceByType: Record<string, string> = {
+    visits: 'Planeación · agenda',
+    services: 'Clientes y servicios',
+    dashboard: 'Indicadores operativos',
+    conflicts: 'Planeación · cruces horarios',
+    unassigned: 'Planeación · visitas sin técnico',
+    workload: 'Planeación · carga de técnicos',
+    proposal: 'Planeación · propuesta de asignación',
+  }
+  message.sourceLabel ||= sourceByType[message.structured?.type || ''] || 'Gemini · contexto operativo'
+  message.queriedAt ||= new Date().toISOString()
+  messages.value.push(message)
+  await saveConversationHistory()
+  await scrollToBottom()
+}
+
+const formatQueryTime = (value: string) => new Intl.DateTimeFormat('es-CO', {
+  dateStyle: 'short',
+  timeStyle: 'short',
+  timeZone: 'America/Bogota',
+}).format(new Date(value))
 
 const selectAssignmentCandidate = (
   proposalKey: string,
@@ -206,7 +415,7 @@ const confirmAssignments = async () => {
         technician,
       })),
     })) as { data?: { message?: string } }
-    messages.value.push({
+    await appendAssistantMessage({
       role: 'assistant',
       content: result.data?.message || 'Asignaciones confirmadas correctamente. Te recomiendo recargar la agenda para ver los cambios.',
     })
@@ -220,7 +429,7 @@ const confirmAssignments = async () => {
 
     // Si el error parece de concurrencia o estado inválido, forzamos la limpieza para evitar bloqueos
     if (/ya tiene|no está activa|no existe|cruce horario/i.test(errorMessage)) {
-      messages.value.push({
+      await appendAssistantMessage({
         role: 'assistant',
         content: `⚠️ La asignación falló porque los datos cambiaron en el servidor: ${errorMessage}. Por favor, vuelve a consultar las visitas sin asignar.`
       })
@@ -372,6 +581,7 @@ const formatUnassignedVisits = (operationalContext: unknown): ChatMessage => {
     content: context.total
       ? `Encontré ${context.total} visita${context.total === 1 ? '' : 's'} activa${context.total === 1 ? '' : 's'} sin técnico asignado.`
       : 'No encontré visitas activas sin técnico asignado en el conjunto consultado.',
+    resultNote: context.limitado ? 'Mostrando los primeros 30 registros disponibles.' : undefined,
     structured: {
       type: 'unassigned',
       sections: [
@@ -415,6 +625,7 @@ const formatWorkload = (operationalContext: unknown): ChatMessage => {
 const formatAssignmentProposal = (operationalContext: unknown): ChatMessage => {
   const context = operationalContext as {
     totalVisitas?: number
+    limitado?: boolean
     propuestas?: Array<{
       visita?: Record<string, unknown>
       candidatos?: Array<Record<string, unknown>>
@@ -427,6 +638,7 @@ const formatAssignmentProposal = (operationalContext: unknown): ChatMessage => {
     content: context.totalVisitas
       ? `Preparé propuestas para ${context.totalVisitas} visita${context.totalVisitas === 1 ? '' : 's'} sin técnico. No se ha ejecutado ninguna asignación.`
       : 'No encontré visitas sin técnico para proponer asignaciones.',
+    resultNote: context.limitado ? 'Se muestran propuestas para las primeras 20 visitas.' : undefined,
     structured: {
       type: 'proposal',
       sections: (context.propuestas || []).map((proposal, index) => ({
@@ -464,12 +676,14 @@ const formatServicesByBranch = (entityContext: unknown) => {
     return {
       role: 'assistant' as const,
       content: `No encontré servicios contratados con una sucursal asociada para ${context.cliente?.nombre || 'este cliente'}.`,
+      sourceLabel: 'Clientes y servicios',
     }
   }
 
   return {
     role: 'assistant' as const,
     content: `Servicios contratados de ${context.cliente?.nombre || 'este cliente'} por sucursal:`,
+    sourceLabel: 'Clientes y servicios',
     structured: {
       type: 'services' as const,
       subject: context.cliente?.nombre || 'este cliente',
@@ -502,6 +716,7 @@ const formatDashboard = (operationalContext: unknown, question: string): ChatMes
   return {
     role: 'assistant',
     content: requested.length === 1 ? requested[0]!.label : 'Indicadores operativos actualizados',
+    sourceLabel: 'Indicadores operativos',
     structured: { type: 'dashboard', kpis },
   }
 }
@@ -631,43 +846,43 @@ const sendMessage = async () => {
       | null
 
     if (operationalContext.propuestaAsignacion) {
-      messages.value.push(formatAssignmentProposal(operationalContext.propuestaAsignacion))
+      await appendAssistantMessage(formatAssignmentProposal(operationalContext.propuestaAsignacion))
       return
     }
 
     if (operationalContext.visitasSinTecnico) {
-      messages.value.push(formatUnassignedVisits(operationalContext.visitasSinTecnico))
+      await appendAssistantMessage(formatUnassignedVisits(operationalContext.visitasSinTecnico))
       return
     }
 
     if (operationalContext.cargaTecnicos) {
-      messages.value.push(formatWorkload(operationalContext.cargaTecnicos))
+      await appendAssistantMessage(formatWorkload(operationalContext.cargaTecnicos))
       return
     }
 
     if (entityContext?.tipo === 'servicios por sucursal') {
       const serviceAnswer = formatServicesByBranch(entityContext)
-      messages.value.push(serviceAnswer)
+      await appendAssistantMessage(serviceAnswer)
       return
     }
 
     if (entityContext?.tipo === 'visitas de cliente' || entityContext?.tipo === 'visitas de técnico') {
-      messages.value.push(formatVisits(entityContext))
+      await appendAssistantMessage(formatVisits(entityContext))
       return
     }
 
     if (operationalContext.conflictosAgenda) {
-      messages.value.push(formatConflicts(operationalContext.conflictosAgenda))
+      await appendAssistantMessage(formatConflicts(operationalContext.conflictosAgenda))
       return
     }
 
     if (operationalContext.agendaConsultada) {
-      messages.value.push(formatPlanning(operationalContext.agendaConsultada))
+      await appendAssistantMessage(formatPlanning(operationalContext.agendaConsultada))
       return
     }
 
     if (/cuántos clientes|cuántas visitas|cumplimiento|ingresos|indicadores|dashboard|servicios activos|visitas pendientes/i.test(routingQuestion)) {
-      messages.value.push(formatDashboard(operationalContext, routingQuestion))
+      await appendAssistantMessage(formatDashboard(operationalContext, routingQuestion))
       return
     }
 
@@ -681,7 +896,7 @@ const sendMessage = async () => {
     const answer = response.data?.answer?.trim()
     if (!answer) throw new Error('Gemini no devolvió una respuesta.')
 
-    messages.value.push({ role: 'assistant', content: answer })
+    await appendAssistantMessage({ role: 'assistant', content: answer })
 
   } catch (requestError) {
     console.error('Error conectando con Gemini:', requestError)
@@ -696,32 +911,88 @@ const sendMessage = async () => {
 </script>
 
 <template>
-  <aside
-    class="fixed right-4 bottom-20 z-[60] flex h-[min(680px,calc(100vh-7rem))] w-[min(420px,calc(100vw-2rem))] flex-col overflow-hidden rounded-xl border border-white/10 bg-[#151515] shadow-2xl"
-    aria-label="Asistente SISFUMI">
-    <header class="flex items-center justify-between border-b border-white/10 px-4 py-3">
-      <div>
-        <p class="font-semibold text-white">Asistente SISFUMI</p>
-        <p class="text-xs text-gray-400">IA en la nube · solo lectura</p>
-      </div>
-      <div class="flex items-center gap-1">
-        <button type="button"
-          class="rounded p-2 text-gray-400 transition hover:bg-white/10 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
-          title="Nueva conversación" aria-label="Iniciar nueva conversación" :disabled="isLoading"
-          @click="startNewConversation">
-          <i class="fas fa-rotate-right"></i>
+  <section class="assistant-workspace relative flex h-[min(760px,calc(100dvh-7rem))] min-h-[560px] flex-1 overflow-hidden rounded-xl border border-[var(--shell-border)] bg-[var(--shell-surface)] shadow-sm" :data-theme="theme">
+    <div v-if="isHistoryOpen" class="assistant-mobile-scrim lg:hidden" @click="isHistoryOpen = false"></div>
+    <aside class="assistant-history flex w-[17rem] shrink-0 flex-col border-r border-[var(--shell-border)] bg-[var(--shell-input)]"
+      :class="{ 'assistant-history-open': isHistoryOpen }" aria-label="Historial de conversaciones">
+      <div class="border-b border-[var(--shell-border)] p-4">
+        <div class="flex items-center justify-between gap-2">
+          <div>
+            <p class="text-sm font-bold text-[var(--shell-text)]">Tus conversaciones</p>
+            <p class="mt-1 text-xs text-[var(--shell-muted)]">Asistente SISFUMI</p>
+          </div>
+          <button type="button" class="assistant-icon-button lg:hidden" aria-label="Cerrar historial" @click="isHistoryOpen = false">
+            <i class="fas fa-times"></i>
+          </button>
+        </div>
+        <button type="button" class="mt-4 flex w-full items-center justify-center gap-2 rounded-lg bg-[#b8000b] px-3 py-2.5 text-sm font-semibold text-white transition hover:bg-[#d60000] disabled:opacity-50"
+          :disabled="isLoading" @click="startNewConversation">
+          <i class="fas fa-plus"></i> Nueva conversación
         </button>
-        <button type="button" class="rounded p-2 text-gray-400 transition hover:bg-white/10 hover:text-white"
-          title="Cerrar asistente" aria-label="Cerrar asistente" @click="emit('close')">
-          <i class="fas fa-times"></i>
-        </button>
+        <label class="assistant-search mt-3 flex items-center gap-2 rounded-lg border border-[var(--shell-border)] bg-[var(--shell-surface)] px-3 py-2">
+          <i class="fas fa-search text-xs text-[var(--shell-muted)]"></i>
+          <input v-model="conversationSearch" class="min-w-0 flex-1 bg-transparent text-sm text-[var(--shell-text)] outline-none placeholder:text-[var(--shell-muted)]" placeholder="Buscar conversaciones" aria-label="Buscar conversaciones" />
+        </label>
+        <div class="mt-3 flex rounded-lg bg-[var(--shell-surface)] p-1 text-xs">
+          <button type="button" class="flex-1 rounded-md px-2 py-1.5 font-medium transition" :class="conversationFilter === 'active' ? 'bg-[var(--shell-input)] text-[var(--shell-text)] shadow-sm' : 'text-[var(--shell-muted)]'" @click="conversationFilter = 'active'">Recientes</button>
+          <button type="button" class="flex-1 rounded-md px-2 py-1.5 font-medium transition" :class="conversationFilter === 'archived' ? 'bg-[var(--shell-input)] text-[var(--shell-text)] shadow-sm' : 'text-[var(--shell-muted)]'" @click="conversationFilter = 'archived'">Archivados</button>
+        </div>
       </div>
-    </header>
 
-    <div ref="messagesContainer" class="flex-1 space-y-3 overflow-y-auto p-4">
+      <div class="min-h-0 flex-1 space-y-1 overflow-y-auto p-2">
+        <p v-if="visibleConversations.length === 0" class="px-3 py-8 text-center text-xs text-[var(--shell-muted)]">{{ conversationSearch ? 'No hay coincidencias.' : 'Aún no hay conversaciones aquí.' }}</p>
+        <article v-for="conversation in visibleConversations" :key="conversation.id" class="assistant-conversation-item group rounded-lg border border-transparent transition"
+          :class="conversation.id === activeConversationId ? 'assistant-conversation-active' : 'hover:bg-[var(--shell-surface)]'">
+          <button type="button" class="block w-full min-w-0 px-3 pb-1 pt-2.5 text-left" :aria-current="conversation.id === activeConversationId ? 'page' : undefined" @click="selectConversation(conversation.id)">
+            <span class="flex items-center gap-1.5 truncate text-sm font-semibold text-[var(--shell-text)]">
+              <i v-if="conversation.pinned" class="fas fa-thumbtack rotate-45 text-[10px] text-[#b8000b]"></i>
+              {{ conversation.title }}
+            </span>
+            <span class="mt-1 block truncate text-xs text-[var(--shell-muted)]">{{ conversation.messages.find((message) => message.role === 'user')?.content || 'Nueva conversación' }}</span>
+            <span class="mt-1.5 block text-[10px] text-[var(--shell-muted)]">{{ formatConversationDate(conversation.updatedAt) }}</span>
+          </button>
+          <div class="flex justify-end gap-1 px-2 pb-1.5 opacity-70 transition group-hover:opacity-100">
+            <button type="button" class="assistant-item-action" :title="conversation.pinned ? 'Quitar de fijados' : 'Fijar conversación'" :aria-label="conversation.pinned ? 'Quitar de fijados' : 'Fijar conversación'" @click="toggleConversationPinned(conversation)"><i class="fas fa-thumbtack"></i></button>
+            <button type="button" class="assistant-item-action" :title="conversationFilter === 'archived' ? 'Desarchivar' : 'Archivar'" :aria-label="conversationFilter === 'archived' ? 'Desarchivar conversación' : 'Archivar conversación'" @click="toggleConversationArchived(conversation)"><i class="fas" :class="conversationFilter === 'archived' ? 'fa-box-open' : 'fa-box-archive'"></i></button>
+            <button type="button" class="assistant-item-action" title="Renombrar" aria-label="Renombrar conversación" @click="renameConversation(conversation)"><i class="fas fa-pen"></i></button>
+            <button type="button" class="assistant-item-action assistant-delete-action" title="Eliminar" aria-label="Eliminar conversación" @click="deleteConversation(conversation)"><i class="fas fa-trash"></i></button>
+          </div>
+        </article>
+      </div>
+      <div class="border-t border-[var(--shell-border)] px-4 py-3 text-[11px] text-[var(--shell-muted)]">Gemini · respuestas basadas en datos autorizados</div>
+    </aside>
+
+    <main class="assistant-chat flex min-w-0 flex-1 flex-col bg-[var(--shell-canvas)]">
+      <header class="flex min-h-[4.25rem] items-center justify-between gap-3 border-b border-[var(--shell-border)] bg-[var(--shell-surface)] px-4 py-3 sm:px-6">
+        <div class="flex min-w-0 items-center gap-3">
+          <button type="button" class="assistant-icon-button" aria-label="Abrir historial" @click="isHistoryOpen = true"><i class="fas fa-bars"></i></button>
+          <div class="min-w-0">
+            <p class="truncate text-base font-bold text-[var(--shell-text)]">{{ activeConversation?.title || 'Asistente SISFUMI' }}</p>
+            <p class="mt-0.5 flex items-center gap-1.5 text-xs text-[var(--shell-muted)]"><span class="assistant-status-dot"></span> Gemini en la nube · {{ authStore.userZone || 'Zona autorizada' }}</p>
+          </div>
+        </div>
+        <div class="flex shrink-0 items-center gap-1">
+          <button type="button" class="assistant-toolbar-button hidden sm:inline-flex" title="Copiar conversación" aria-label="Copiar conversación" @click="copyConversation"><i class="far fa-copy"></i><span class="hidden md:inline">Copiar</span></button>
+          <button type="button" class="assistant-toolbar-button hidden sm:inline-flex" title="Exportar conversación" aria-label="Exportar conversación" @click="exportConversation"><i class="fas fa-download"></i></button>
+          <button type="button" class="assistant-toolbar-button" title="Nueva conversación" aria-label="Nueva conversación" :disabled="isLoading" @click="startNewConversation"><i class="fas fa-plus"></i><span class="hidden md:inline">Nueva</span></button>
+        </div>
+      </header>
+
+      <div ref="messagesContainer" class="assistant-messages flex-1 space-y-4 overflow-y-auto px-4 py-5 sm:px-8 sm:py-7">
+        <div v-if="messages.length === 1 && messages[0]?.role === 'assistant'" class="assistant-welcome mx-auto flex max-w-2xl flex-col items-center px-3 py-8 text-center sm:py-14">
+          <div class="grid size-12 place-items-center rounded-2xl bg-red-700 text-lg text-white shadow-sm"><i class="fas fa-sparkles"></i></div>
+          <h1 class="mt-5 text-2xl font-bold tracking-tight text-[var(--shell-text)] sm:text-3xl">¿Qué necesitas resolver?</h1>
+          <p class="mt-2 max-w-lg text-sm leading-6 text-[var(--shell-muted)]">Consulta visitas, clientes y técnicos de tu zona. Las respuestas muestran los datos disponibles para tu perfil.</p>
+          <div class="mt-6 grid w-full gap-2 sm:grid-cols-2">
+            <button type="button" class="assistant-suggestion" @click="askSuggestedQuestion('¿Qué visitas tengo hoy?')"><i class="fas fa-calendar-day text-[#b8000b]"></i><span>¿Qué visitas hay hoy?</span></button>
+            <button type="button" class="assistant-suggestion" @click="askSuggestedQuestion('¿Qué visitas siguen sin técnico esta semana?')"><i class="fas fa-user-clock text-[#b8000b]"></i><span>Visitas sin técnico esta semana</span></button>
+            <button type="button" class="assistant-suggestion" @click="askSuggestedQuestion('¿Cómo está la carga de los técnicos esta semana?')"><i class="fas fa-people-group text-[#b8000b]"></i><span>Carga de los técnicos</span></button>
+            <button type="button" class="assistant-suggestion" @click="askSuggestedQuestion('¿Qué servicios tiene un cliente?')"><i class="fas fa-bug text-[#b8000b]"></i><span>Servicios de un cliente</span></button>
+          </div>
+        </div>
       <div v-for="(message, index) in messages" :key="`${message.role}-${index}`"
-        class="max-w-[90%] rounded-lg px-3 py-2 text-sm whitespace-pre-wrap"
-        :class="message.role === 'user' ? 'ml-auto bg-red-700 text-white' : 'bg-white/10 text-gray-200'">
+        class="assistant-message max-w-[min(94%,58rem)] rounded-xl border px-4 py-3 text-sm whitespace-pre-wrap shadow-sm sm:px-5 sm:py-4"
+        :class="message.role === 'user' ? 'assistant-user ml-auto border-red-700 bg-red-700 text-white' : 'mr-auto bg-[var(--shell-surface)] text-[var(--shell-text)]'">
         <template v-if="message.structured?.type === 'visits'">
           <p class="mb-3 font-semibold text-white">Visitas de {{ message.structured.subject }}</p>
           <div v-if="message.structured.metrics" class="mb-3 grid grid-cols-3 gap-2">
@@ -951,9 +1222,14 @@ const sendMessage = async () => {
           </section>
         </template>
         <template v-else>{{ message.content }}</template>
+        <footer v-if="message.role === 'assistant' && message.queriedAt" class="assistant-message-meta mt-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-[var(--shell-border)] pt-2 text-[10px] text-[var(--shell-muted)]">
+          <span><i class="fas fa-database mr-1.5"></i>{{ message.sourceLabel }}</span>
+          <time :datetime="message.queriedAt">Consultado {{ formatQueryTime(message.queriedAt) }}</time>
+          <span v-if="message.resultNote" class="w-full text-amber-700">{{ message.resultNote }}</span>
+        </footer>
       </div>
       <div v-if="isLoading"
-        class="flex max-w-[90%] items-center gap-2 rounded-lg bg-white/10 px-3 py-2 text-sm text-gray-400"
+        class="assistant-loading mr-auto flex max-w-[min(94%,58rem)] items-center gap-2 rounded-xl border border-[var(--shell-border)] bg-[var(--shell-surface)] px-4 py-3 text-sm text-[var(--shell-muted)]"
         aria-live="polite">
         <span class="typing-dots" aria-hidden="true">
           <span class="typing-dot"></span>
@@ -964,27 +1240,189 @@ const sendMessage = async () => {
       </div>
     </div>
 
-    <p v-if="error" class="border-t border-red-500/30 bg-red-950/40 px-4 py-2 text-xs text-red-200">
+    <p v-if="error" class="assistant-error border-t border-red-500/30 bg-red-50 px-4 py-2 text-xs text-red-800">
       {{ error }}
     </p>
 
-    <form class="border-t border-white/10 p-3" @submit.prevent="sendMessage">
-      <div class="flex items-end gap-2">
-        <textarea v-model="input" rows="2"
-          class="min-w-0 flex-1 resize-none rounded-lg border border-white/10 bg-black/20 px-3 py-2 text-sm text-white outline-none placeholder:text-gray-500 focus:border-red-500"
-          placeholder="Escribe una pregunta..." :disabled="isLoading"
+    <form class="assistant-composer shrink-0 border-t border-[var(--shell-border)] bg-[var(--shell-surface)] px-4 py-3 sm:px-8 sm:py-4" @submit.prevent="sendMessage">
+      <div class="mx-auto flex max-w-4xl items-end gap-2 rounded-xl border border-[var(--shell-border)] bg-[var(--shell-input)] p-2 transition focus-within:border-red-700 focus-within:ring-2 focus-within:ring-red-700/10">
+        <textarea v-model="input" rows="1"
+          class="max-h-36 min-w-0 flex-1 resize-y bg-transparent px-2 py-2 text-sm text-[var(--shell-text)] outline-none placeholder:text-[var(--shell-muted)]"
+          placeholder="Pregunta sobre visitas, clientes o técnicos…" :disabled="isLoading"
+          aria-label="Escribe tu pregunta para el asistente"
           @keydown.enter.exact.prevent="sendMessage"></textarea>
         <button type="submit"
-          class="rounded-lg bg-red-700 p-3 text-white transition hover:bg-red-600 disabled:cursor-not-allowed disabled:opacity-50"
+          class="grid size-10 shrink-0 place-items-center rounded-lg bg-[#b8000b] text-white transition hover:bg-[#d60000] disabled:cursor-not-allowed disabled:opacity-50"
           title="Enviar pregunta" aria-label="Enviar pregunta" :disabled="!canSend">
           <i class="fas fa-paper-plane"></i>
         </button>
       </div>
+      <p class="mx-auto mt-2 max-w-4xl text-center text-[10px] leading-4 text-[var(--shell-muted)]">Las respuestas se basan en los datos autorizados de tu zona. Verifica la información antes de confirmar cambios.</p>
     </form>
-  </aside>
+    </main>
+  </section>
 </template>
 
 <style scoped>
+.assistant-workspace {
+  --assistant-accent: #b8000b;
+  height: min(760px, calc(100dvh - 7rem));
+  min-height: 35rem;
+}
+
+.assistant-chat {
+  min-height: 0;
+}
+
+.assistant-history {
+  z-index: 4;
+}
+
+.assistant-mobile-scrim {
+  position: absolute;
+  z-index: 3;
+  inset: 0;
+  background: rgb(0 0 0 / 35%);
+}
+
+.assistant-conversation-active {
+  border-color: rgb(184 0 11 / 16%);
+  background: rgb(184 0 11 / 7%);
+}
+
+.assistant-icon-button,
+.assistant-toolbar-button,
+.assistant-item-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  border-radius: 0.5rem;
+  color: var(--shell-muted);
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.assistant-icon-button {
+  width: 2.25rem;
+  height: 2.25rem;
+}
+
+.assistant-toolbar-button {
+  min-height: 2.25rem;
+  padding: 0 0.65rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.assistant-item-action {
+  width: 1.75rem;
+  height: 1.75rem;
+  font-size: 0.65rem;
+}
+
+.assistant-icon-button:hover,
+.assistant-toolbar-button:hover,
+.assistant-item-action:hover {
+  background: var(--shell-input);
+  color: var(--shell-text);
+}
+
+.assistant-delete-action:hover {
+  color: #b91c1c;
+}
+
+.assistant-status-dot {
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 50%;
+  background: #15803d;
+  box-shadow: 0 0 0 2px rgb(21 128 61 / 12%);
+}
+
+.assistant-suggestion {
+  display: flex;
+  min-height: 3rem;
+  align-items: center;
+  gap: 0.65rem;
+  border: 1px solid var(--shell-border);
+  border-radius: 0.75rem;
+  background: var(--shell-surface);
+  padding: 0.65rem 0.8rem;
+  text-align: left;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--shell-text);
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.assistant-suggestion:hover {
+  border-color: rgb(184 0 11 / 45%);
+  background: var(--shell-input);
+}
+
+.assistant-message:not(.assistant-user) [class~="text-white"],
+.assistant-message:not(.assistant-user) [class~="text-gray-100"],
+.assistant-message:not(.assistant-user) [class~="text-gray-200"],
+.assistant-message:not(.assistant-user) [class~="text-gray-300"],
+.assistant-message:not(.assistant-user) [class~="text-gray-400"],
+.assistant-message:not(.assistant-user) [class~="text-gray-500"] {
+  color: var(--shell-text);
+}
+
+.assistant-message:not(.assistant-user) article {
+  border-color: var(--shell-border);
+  background-color: var(--shell-input);
+}
+
+.assistant-message:not(.assistant-user) article p + p {
+  color: var(--shell-muted);
+}
+
+.assistant-message:not(.assistant-user) section h4 {
+  color: var(--shell-muted);
+}
+
+.assistant-message:not(.assistant-user) button:not(.bg-red-700):not(.bg-emerald-600):not(.bg-blue-500) {
+  color: var(--shell-text);
+}
+
+[data-theme="dark"] .assistant-error {
+  background: #450a0a;
+  color: #fecaca;
+}
+
+@media (max-width: 1023px) {
+  .assistant-history {
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: min(19rem, 86vw);
+    transform: translateX(-102%);
+    transition: transform 180ms ease;
+  }
+
+  .assistant-history-open {
+    transform: translateX(0);
+  }
+}
+
+@media (max-width: 640px) {
+  .assistant-workspace {
+    height: calc(100dvh - 8rem);
+    min-height: 30rem;
+    margin: -0.25rem;
+    border-radius: 0.75rem;
+  }
+
+  .assistant-messages {
+    padding-top: 1rem;
+    padding-bottom: 1rem;
+  }
+
+  .assistant-message {
+    max-width: 100%;
+  }
+}
+
 .typing-dots {
   display: inline-flex;
   align-items: center;
