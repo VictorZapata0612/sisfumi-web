@@ -34,13 +34,7 @@ type ChatMessage = {
   }
 }
 
-type OllamaResponse = {
-  message?: {
-    content?: string
-  }
-}
-
-type OllamaMessage = {
+type AssistantMessage = {
   role: 'system' | 'user' | 'assistant'
   content: string
 }
@@ -51,17 +45,15 @@ const emit = defineEmits<{
 
 const authStore = useAuthStore()
 const dashboardStore = useDashboardStore()
-const ollamaBaseUrl = (import.meta.env.VITE_OLLAMA_URL || 'http://127.0.0.1:11434').replace(/\/$/, '')
-const ollamaModel = import.meta.env.VITE_OLLAMA_MODEL || 'sisfumi-assistant'
 const input = ref('')
 const isLoading = ref(false)
-const loadingStatus = ref('Ollama está preparando la respuesta...')
+const loadingStatus = ref('Preparando la respuesta...')
 const error = ref('')
 const messagesContainer = ref<HTMLElement | null>(null)
 const welcomeMessage: ChatMessage = {
   role: 'assistant',
   content:
-    'Hola. Soy el asistente local de SISFUMI. Puedo ayudarte a entender la aplicación y analizar los indicadores autorizados de tu operación.',
+    'Hola. Soy el asistente de SISFUMI. Puedo ayudarte a entender la aplicación y analizar los indicadores autorizados de tu operación.',
 }
 const messages = ref<ChatMessage[]>([welcomeMessage])
 const selectedAssignments = ref<Record<string, string>>({})
@@ -97,7 +89,7 @@ const saveConversationHistory = async () => {
   if (!sessionRef) return
 
   try {
-    // Guardamos un máximo de 20 mensajes para no exceder la ventana de contexto de Ollama
+    // Guardamos un máximo de 20 mensajes para mantener la conversación acotada.
     const messagesToSave = messages.value.slice(-20)
     await setDoc(sessionRef, {
       messages: messagesToSave,
@@ -114,7 +106,7 @@ onMounted(() => {
 
 const canSend = computed(() => input.value.trim().length > 0 && !isLoading.value)
 
-const getRecentConversation = (): OllamaMessage[] =>
+const getRecentConversation = (): AssistantMessage[] =>
   messages.value
     .slice(-6)
     .map((message) => ({
@@ -631,9 +623,7 @@ const sendMessage = async () => {
   await saveConversationHistory()
   await scrollToBottom()
   isLoading.value = true
-  loadingStatus.value = 'Ollama está preparando la respuesta...'
-  let timeoutId: number | undefined
-
+  loadingStatus.value = 'Preparando la respuesta...'
   try {
     const operationalContext = await getOperationalContext(routingQuestion)
     const entityContext = operationalContext.entidadConsultada as
@@ -681,53 +671,24 @@ const sendMessage = async () => {
       return
     }
 
-    const context = `Contexto operativo autorizado de SISFUMI:\n${JSON.stringify(operationalContext)}\n\nReglas de interpretación: si existe serviciosPorSucursal, responde agrupando cada servicio bajo su sucursal y no enumeres fechas ni menciones agenda o historial. Usa serviciosContratados solo para describir servicios contratados. Usa visitasFuturas para preguntas sobre próximas visitas. Usa historialPasado solo para visitas anteriores. Nunca presentes una fecha de historial como pendiente, futura o programada. Usa visitasDelMes únicamente para el indicador mensual, agendaDeHoy para la fecha actual y visitasPendientesFuturas para pendientes futuros.`
-    const apiMessages: OllamaMessage[] = [
-      {
-        role: 'system',
-        content:
-          'Eres el asistente interno de SISFUMI. Usa la conversación reciente para entender preguntas de seguimiento. Responde únicamente con el contexto operativo entregado y no inventes datos. Este asistente es de solo lectura.',
-      },
-      ...conversationHistory,
-      {
-        role: 'user' as const,
-        content: `${context}\n\nPregunta del usuario:\n${content}`,
-      },
-    ]
-    loadingStatus.value = 'Ollama está generando la respuesta...'
-    const controller = new AbortController()
-    timeoutId = window.setTimeout(() => controller.abort(), 300000)
-    const response = await fetch(`${ollamaBaseUrl}/api/chat`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: controller.signal,
-      body: JSON.stringify({
-        model: ollamaModel,
-        stream: false,
-        keep_alive: '10m',
-        options: { temperature: 0.2, num_predict: 192 },
-        messages: apiMessages,
-      }),
-    })
-
-    if (!response.ok) {
-      throw new Error(`Ollama respondió con HTTP ${response.status}.`)
-    }
-
-    loadingStatus.value = 'Ollama está escribiendo...'
-    const data = (await response.json()) as OllamaResponse
-    const answer = data.message?.content?.trim()
-    if (!answer) throw new Error('Ollama no devolvió una respuesta.')
+    loadingStatus.value = 'Gemini está generando la respuesta...'
+    const assistantChat = httpsCallable(functions, 'assistantChat')
+    const response = await assistantChat({
+      message: content,
+      context: operationalContext,
+      history: conversationHistory.filter((message) => message.role !== 'system'),
+    }) as { data?: { answer?: string } }
+    const answer = response.data?.answer?.trim()
+    if (!answer) throw new Error('Gemini no devolvió una respuesta.')
 
     messages.value.push({ role: 'assistant', content: answer })
 
   } catch (requestError) {
-    console.error('Error conectando con Ollama:', requestError)
-    error.value = requestError instanceof DOMException && requestError.name === 'AbortError'
-      ? `Ollama tardó más de 5 minutos en responder. Verifica el modelo ${ollamaModel} o reduce el volumen de datos de la consulta.`
-      : `No se pudo conectar con el asistente local (${ollamaBaseUrl}). Verifica que Ollama esté ejecutándose con el modelo ${ollamaModel}.`
+    console.error('Error conectando con Gemini:', requestError)
+    error.value = requestError instanceof Error
+      ? requestError.message
+      : 'No se pudo conectar con el asistente en la nube. Inténtalo de nuevo más tarde.'
   } finally {
-    if (timeoutId !== undefined) window.clearTimeout(timeoutId)
     isLoading.value = false
     await scrollToBottom()
   }
@@ -741,7 +702,7 @@ const sendMessage = async () => {
     <header class="flex items-center justify-between border-b border-white/10 px-4 py-3">
       <div>
         <p class="font-semibold text-white">Asistente SISFUMI</p>
-        <p class="text-xs text-gray-400">Modelo local · solo lectura</p>
+        <p class="text-xs text-gray-400">IA en la nube · solo lectura</p>
       </div>
       <div class="flex items-center gap-1">
         <button type="button"
