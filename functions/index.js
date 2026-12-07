@@ -404,6 +404,12 @@ exports.assistantChat = onCall(
     if (!response.ok) {
       const details = await response.text()
       logger.error('Gemini rechazó la solicitud.', { status: response.status, details })
+      if (response.status === 402) {
+        throw new HttpsError(
+          'failed-precondition',
+          'El proyecto de Gemini asociado a la clave no tiene saldo prepago. Para usar el nivel gratuito, configura una clave de un proyecto de Google AI Studio sin facturación vinculada.',
+        )
+      }
       if (response.status === 429) {
         throw new HttpsError('resource-exhausted', 'Se alcanzó el límite gratuito de consultas. Inténtalo más tarde.')
       }
