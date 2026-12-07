@@ -2,7 +2,7 @@
 import { ref, onMounted } from 'vue'
 import { RouterLink } from 'vue-router'
 
-const lastUpdated = '1 de Octubre de 2026'
+const lastUpdated = '7 de diciembre de 2026'
 
 const companyInfo = {
   name: 'Control Total & P. H.',
@@ -207,6 +207,19 @@ onMounted(() => {
         </ul>
         <p class="text-gray-300 text-sm md:text-base leading-relaxed">
           Aunque aplicamos medidas razonables y apropiadas, ningún sistema de transmisión o almacenamiento electrónico puede garantizar seguridad absoluta. Si identifica un posible incidente de seguridad o tiene preguntas sobre estas medidas, puede comunicarse con {{ companyInfo.email }}.
+        </p>
+      </section>
+
+      <section class="bg-[#151515] border border-white/10 rounded-2xl p-6 md:p-8 space-y-4">
+        <h2 class="text-2xl font-bold text-white flex items-center gap-3">
+          <i class="fas fa-robot text-brand-red"></i>
+          Asistente de inteligencia artificial
+        </h2>
+        <p class="text-gray-300 text-sm md:text-base leading-relaxed">
+          El asistente usa Gemini de Google. Para clasificar una consulta envía el mensaje y las preguntas recientes del usuario; para responder una consulta operativa envía además un resumen mínimo de los datos autorizados. SISFUMI filtra del contexto operativo correos, teléfonos, direcciones e identificaciones y redacta algunos patrones comunes de correo, celular e identificación que detecta en el texto. No escriba información personal sensible que no sea necesaria.
+        </p>
+        <p class="text-gray-300 text-sm md:text-base leading-relaxed">
+          Con el nivel gratuito de Gemini, Google indica que las solicitudes y respuestas pueden utilizarse para mejorar sus productos. Consulte las <a href="https://ai.google.dev/gemini-api/docs/pricing" target="_blank" rel="noopener noreferrer" class="text-brand-red hover:underline">condiciones vigentes de Gemini</a>. Las conversaciones del asistente se guardan en SISFUMI hasta que el usuario las elimine desde el historial. Esa eliminación borra la conversación de SISFUMI y no equivale a una solicitud de eliminación independiente ante Google.
         </p>
       </section>
 

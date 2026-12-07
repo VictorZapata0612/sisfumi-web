@@ -12,6 +12,7 @@ import {
   getPlanningContext,
   getTechnicianWorkloadContext,
   getUnassignedVisitsContext,
+  isPlanningQuestion,
   isAssignmentProposalQuestion,
   isTechnicianWorkloadQuestion,
   isUnassignedVisitsQuestion,
@@ -52,6 +53,31 @@ type ChatMessage = {
 type AssistantMessage = {
   role: 'system' | 'user' | 'assistant'
   content: string
+}
+
+type AssistantIntentName =
+  | 'planning'
+  | 'unassigned_visits'
+  | 'technician_workload'
+  | 'assignment_proposal'
+  | 'planning_conflicts'
+  | 'client_services'
+  | 'client_visits'
+  | 'client_profile'
+  | 'technician_profile'
+  | 'dashboard'
+  | 'general'
+
+type AssistantIntentResult = {
+  intent: AssistantIntentName
+  normalizedQuestion: string
+  entityType: 'client' | 'technician' | 'branch' | 'none'
+  entityName: string
+  dateStart: string | null
+  dateEnd: string | null
+  needsClarification: boolean
+  clarifyingQuestion: string
+  generalAnswer: string
 }
 
 type Conversation = {
@@ -184,11 +210,42 @@ const canSend = computed(() => input.value.trim().length > 0 && !isLoading.value
 
 const getRecentConversation = (): AssistantMessage[] =>
   messages.value
+    .filter((message) => message.role === 'user')
     .slice(-6)
     .map((message) => ({
       role: message.role,
-      content: message.content.slice(0, 800),
+      content: message.content.slice(0, 400),
     }))
+
+const getBogotaDateParts = (date = new Date()) => {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Bogota',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date)
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]))
+  return { year: Number(values.year), month: Number(values.month), day: Number(values.day) }
+}
+
+const getBogotaDateISO = () => {
+  const { year, month, day } = getBogotaDateParts()
+  return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
+}
+
+const getBogotaDateRange = (startDate: string | null, inclusiveEndDate: string | null) => {
+  const isValidDate = (value: string | null): value is string => {
+    if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
+    const parsed = new Date(`${value}T00:00:00.000Z`)
+    return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value
+  }
+  if (!isValidDate(startDate) || !isValidDate(inclusiveEndDate) || startDate > inclusiveEndDate) return null
+
+  const start = new Date(`${startDate}T05:00:00.000Z`)
+  const end = new Date(`${inclusiveEndDate}T05:00:00.000Z`)
+  end.setUTCDate(end.getUTCDate() + 1)
+  return { startDateISO: start.toISOString(), endDateISO: end.toISOString() }
+}
 
 const getRoutingQuestion = (currentQuestion: string) => {
   const previousUserMessage = [...messages.value]
@@ -441,20 +498,23 @@ const confirmAssignments = async () => {
   }
 }
 
-const getOperationalContext = async (question: string) => {
-  const asksUnassigned = isUnassignedVisitsQuestion(question)
-  const asksWorkload = isTechnicianWorkloadQuestion(question)
-  const asksAssignmentProposal = isAssignmentProposalQuestion(question)
-  const asksConflict = /conflict|cruce|solapamiento|choque/i.test(question)
+const getOperationalContext = async (question: string, intent: AssistantIntentResult) => {
+  const asksUnassigned = intent.intent === 'unassigned_visits' || isUnassignedVisitsQuestion(question)
+  const asksWorkload = intent.intent === 'technician_workload' || isTechnicianWorkloadQuestion(question)
+  const asksAssignmentProposal = intent.intent === 'assignment_proposal' || isAssignmentProposalQuestion(question)
+  const asksConflict = intent.intent === 'planning_conflicts' || /conflict|cruce|solapamiento|choque/i.test(question)
+  const asksEntityByIntent = ['client_services', 'client_visits', 'client_profile', 'technician_profile'].includes(intent.intent)
   const asksPlanning =
     asksUnassigned ||
     asksWorkload ||
     asksAssignmentProposal ||
     asksConflict ||
+    intent.intent === 'planning' ||
+    Boolean(intent.dateStart && intent.dateEnd) ||
     /agenda|hoy|mañana|manana|esta semana|próxima semana|proxima semana|este mes|\d{1,2}\s+de\s+/i.test(
       question,
     )
-  const asksEntity = /cliente|técnic|tecnico|servicio|sucursal|rendimiento|desempeño/i.test(question)
+  const asksEntity = asksEntityByIntent || /cliente|técnic|tecnico|servicio|sucursal|rendimiento|desempeño/i.test(question)
 
   loadingStatus.value = asksPlanning
     ? 'Consultando agenda autorizada...'
@@ -464,22 +524,27 @@ const getOperationalContext = async (question: string) => {
 
   const entityContext = asksEntity ? await getAgentEntityContext(question) : null
   const hasExplicitDateRange =
+    Boolean(intent.dateStart && intent.dateEnd) ||
     /hoy|mañana|manana|pasado mañana|pasado manana|esta semana|próxima semana|proxima semana|este mes|\d{1,2}\s+de\s+/i.test(
       question,
     )
+  const resolvedRange = getBogotaDateRange(intent.dateStart, intent.dateEnd)
+  const planningQuestion = asksAssignmentProposal && !hasExplicitDateRange
+    ? `${question} este mes`
+    : (intent.intent === 'planning' || asksConflict) && !hasExplicitDateRange
+      ? `${question} esta semana`
+      : question
   const planningContext = asksPlanning
-    ? await getPlanningContext(
-      asksAssignmentProposal && !hasExplicitDateRange ? `${question} este mes` : question,
-    )
+    ? await getPlanningContext(planningQuestion, resolvedRange)
     : null
   const conflictContext = asksConflict
-    ? await getPlanningConflictContext(question, planningContext)
+    ? await getPlanningConflictContext(`conflicto de agenda ${question}`, planningContext)
     : null
   const planningVisits = (planningContext?.visitas || []) as AgentVisit[]
 
   if (asksUnassigned || asksWorkload) {
     let visits = planningVisits
-    if (visits.length === 0) {
+    if (visits.length === 0 && !planningContext) {
       await dashboardStore.fetchDashboardData()
       visits = [...dashboardStore.todaysAgenda, ...dashboardStore.pendingVisits] as AgentVisit[]
     }
@@ -521,8 +586,8 @@ const getOperationalContext = async (question: string) => {
     tecnicos: visit.fumigadores_asignados || [],
     zona: visit.zona,
   })
-  const today = new Date()
-  today.setHours(0, 0, 0, 0)
+  const bogotaToday = getBogotaDateParts()
+  const today = new Date(Date.UTC(bogotaToday.year, bogotaToday.month - 1, bogotaToday.day, 5))
   const isFutureVisit = (visit: (typeof dashboardStore.pendingVisits)[number]) => {
     const date = new Date(visit.fecha_visita)
     return !Number.isNaN(date.getTime()) && date >= today
@@ -531,7 +596,7 @@ const getOperationalContext = async (question: string) => {
   const overduePendingVisits = dashboardStore.pendingVisits.filter((visit) => !isFutureVisit(visit))
 
   return {
-    fechaConsulta: new Date().toISOString().slice(0, 10),
+    fechaConsulta: getBogotaDateISO(),
     alcance: {
       rol: authStore.userRole || 'Sin rol',
       zona: authStore.userZone || 'Sin zona',
@@ -775,9 +840,42 @@ const formatVisits = (entityContext: unknown): ChatMessage => {
   }
 }
 
-const formatPlanning = (planningContext: unknown): ChatMessage => {
-  const context = planningContext as { visitas?: Array<Record<string, unknown>> }
-  const visits = context.visitas || []
+const formatPlanning = (
+  planningContext: unknown,
+  question = '',
+  entityName = '',
+  entityType: AssistantIntentResult['entityType'] = 'none',
+): ChatMessage => {
+  const context = planningContext as {
+    visitas?: Array<Record<string, unknown>>
+    rango?: { startDateISO?: string; endDateISO?: string }
+  }
+  let allVisits = context.visitas || []
+  if (entityName) {
+    const normalize = (value: unknown) => String(value || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLocaleLowerCase('es-CO')
+    const term = normalize(entityName)
+    allVisits = allVisits.filter((visit) => {
+      const candidates = entityType === 'technician'
+        ? (Array.isArray(visit.fumigadores_asignados) ? visit.fumigadores_asignados : [])
+        : entityType === 'branch'
+          ? [visit.sucursal, visit.nombre_sucursal]
+          : [visit.nombre_cliente, visit.clientName]
+      return candidates.some((candidate) => {
+        const candidateName = normalize(candidate)
+        return Boolean(candidateName && (candidateName.includes(term) || term.includes(candidateName)))
+      })
+    })
+  }
+  const visits = /\brealizadas?\b|\bcumplidas?\b/i.test(question)
+    ? allVisits.filter((visit) => /realizad[oa]|cumplid[oa]/i.test(String(visit.estado_visita || '')))
+    : /\bcanceladas?\b/i.test(question)
+      ? allVisits.filter((visit) => /cancelad[oa]/i.test(String(visit.estado_visita || '')))
+      : /\bpendientes?\b|\bpor hacer\b/i.test(question)
+        ? allVisits.filter((visit) => !/realizad[oa]|cumplid[oa]|cancelad[oa]/i.test(String(visit.estado_visita || '')))
+        : allVisits
   const formatDate = (value: unknown) => {
     const date = new Date(String(value || ''))
     if (Number.isNaN(date.getTime())) return 'Fecha sin dato'
@@ -786,12 +884,24 @@ const formatPlanning = (planningContext: unknown): ChatMessage => {
     }).format(date)
   }
 
+  const start = context.rango?.startDateISO ? new Date(context.rango.startDateISO) : null
+  const end = context.rango?.endDateISO ? new Date(context.rango.endDateISO) : null
+  if (end && !Number.isNaN(end.getTime())) end.setUTCDate(end.getUTCDate() - 1)
+  const formatRangeDate = (date: Date | null) => date && !Number.isNaN(date.getTime())
+    ? new Intl.DateTimeFormat('es-CO', { dateStyle: 'medium', timeZone: 'America/Bogota' }).format(date)
+    : null
+  const rangeLabel = start && end && formatRangeDate(start) && formatRangeDate(end)
+    ? ` entre ${formatRangeDate(start)} y ${formatRangeDate(end)}`
+    : ''
+
   return {
     role: 'assistant',
-    content: 'Agenda consultada',
+    content: visits.length
+      ? `Encontré ${visits.length} visita${visits.length === 1 ? '' : 's'} en la agenda${rangeLabel}.`
+      : `No encontré visitas en la agenda${rangeLabel}.`,
     structured: {
       type: 'visits',
-      subject: 'la agenda solicitada',
+      subject: entityName || 'la agenda solicitada',
       sections: [{
         title: 'Visitas encontradas',
         items: visits.map((visit) => ({
@@ -826,6 +936,33 @@ const formatConflicts = (conflictContext: unknown): ChatMessage => {
   }
 }
 
+const inferFallbackIntent = (question: string): AssistantIntentResult => {
+  const routingQuestion = getRoutingQuestion(question)
+  let intent: AssistantIntentName = 'general'
+  if (isAssignmentProposalQuestion(routingQuestion)) intent = 'assignment_proposal'
+  else if (isUnassignedVisitsQuestion(routingQuestion)) intent = 'unassigned_visits'
+  else if (isTechnicianWorkloadQuestion(routingQuestion)) intent = 'technician_workload'
+  else if (/conflict|cruce|solapamiento|choque/i.test(routingQuestion)) intent = 'planning_conflicts'
+  else if (/servicio|sucursal/i.test(routingQuestion) && /cliente/i.test(routingQuestion)) intent = 'client_services'
+  else if (/visitas?/i.test(routingQuestion) && /cliente/i.test(routingQuestion)) intent = 'client_visits'
+  else if (/cliente/i.test(routingQuestion)) intent = 'client_profile'
+  else if (/técnic|tecnico/i.test(routingQuestion)) intent = 'technician_profile'
+  else if (isPlanningQuestion(routingQuestion)) intent = 'planning'
+  else if (/cuántos|cuántas|cumplimiento|ingresos|indicadores|dashboard|servicios activos|visitas pendientes/i.test(routingQuestion)) intent = 'dashboard'
+
+  return {
+    intent,
+    normalizedQuestion: routingQuestion,
+    entityType: intent === 'technician_profile' || intent === 'technician_workload' ? 'technician' : 'none',
+    entityName: '',
+    dateStart: null,
+    dateEnd: null,
+    needsClarification: false,
+    clarifyingQuestion: '',
+    generalAnswer: '',
+  }
+}
+
 const sendMessage = async () => {
   const content = input.value.trim()
   if (!content || isLoading.value) return
@@ -840,7 +977,49 @@ const sendMessage = async () => {
   isLoading.value = true
   loadingStatus.value = 'Preparando la respuesta...'
   try {
-    const operationalContext = await getOperationalContext(routingQuestion)
+    loadingStatus.value = 'Entendiendo tu pregunta...'
+    let intent: AssistantIntentResult
+    try {
+      const classifyIntent = httpsCallable(functions, 'classifyAssistantIntent')
+      const classified = await classifyIntent({ message: content, history: conversationHistory }) as { data?: AssistantIntentResult }
+      if (!classified.data || !classified.data.intent) throw new Error('Clasificación incompleta')
+      intent = classified.data
+    } catch (classificationError) {
+      console.warn('No se pudo clasificar semánticamente la consulta; se usará la detección local.', classificationError)
+      intent = inferFallbackIntent(content)
+    }
+
+    const normalizedQuestion = intent.normalizedQuestion?.trim() || routingQuestion
+    const entityLabel = intent.entityType === 'client'
+      ? 'cliente'
+      : intent.entityType === 'technician'
+        ? 'técnico'
+        : intent.entityType === 'branch'
+          ? 'sucursal'
+          : ''
+    const effectiveQuestion = intent.entityName && entityLabel &&
+      !normalizedQuestion.toLocaleLowerCase('es-CO').includes(intent.entityName.toLocaleLowerCase('es-CO'))
+      ? `${normalizedQuestion}\n${entityLabel}: ${intent.entityName}`
+      : normalizedQuestion
+    if (intent.needsClarification) {
+      await appendAssistantMessage({
+        role: 'assistant',
+        content: intent.clarifyingQuestion || '¿Me das un poco más de detalle para consultar la información correcta?',
+      })
+      return
+    }
+
+    if (intent.intent === 'general' && intent.generalAnswer?.trim()) {
+      await appendAssistantMessage({ role: 'assistant', content: intent.generalAnswer.trim() })
+      return
+    }
+
+    const operationalContext: Record<string, unknown> = intent.intent === 'general'
+      ? {
+        alcance: { rol: authStore.userRole || 'Sin rol', zona: authStore.userZone || 'Sin zona' },
+        nota: 'No se consultaron datos operativos para esta conversación.',
+      }
+      : await getOperationalContext(effectiveQuestion, intent)
     const entityContext = operationalContext.entidadConsultada as
       | { tipo?: string; cliente?: { nombre?: string }; serviciosPorSucursal?: Record<string, Array<{ tipo?: string; frecuencia?: string; estado?: string }>> }
       | null
@@ -857,6 +1036,17 @@ const sendMessage = async () => {
 
     if (operationalContext.cargaTecnicos) {
       await appendAssistantMessage(formatWorkload(operationalContext.cargaTecnicos))
+      return
+    }
+
+    if (intent.dateStart && operationalContext.agendaConsultada &&
+      ['planning', 'dashboard', 'client_visits'].includes(intent.intent)) {
+      await appendAssistantMessage(formatPlanning(
+        operationalContext.agendaConsultada,
+        effectiveQuestion,
+        intent.entityName,
+        intent.entityType,
+      ))
       return
     }
 
@@ -877,19 +1067,24 @@ const sendMessage = async () => {
     }
 
     if (operationalContext.agendaConsultada) {
-      await appendAssistantMessage(formatPlanning(operationalContext.agendaConsultada))
+      await appendAssistantMessage(formatPlanning(
+        operationalContext.agendaConsultada,
+        effectiveQuestion,
+        intent.entityName,
+        intent.entityType,
+      ))
       return
     }
 
-    if (/cuántos clientes|cuántas visitas|cumplimiento|ingresos|indicadores|dashboard|servicios activos|visitas pendientes/i.test(routingQuestion)) {
-      await appendAssistantMessage(formatDashboard(operationalContext, routingQuestion))
+    if (intent.intent === 'dashboard' || /cuántos clientes|cuántas visitas|cumplimiento|ingresos|indicadores|dashboard|servicios activos|visitas pendientes/i.test(effectiveQuestion)) {
+      await appendAssistantMessage(formatDashboard(operationalContext, effectiveQuestion))
       return
     }
 
     loadingStatus.value = 'Gemini está generando la respuesta...'
     const assistantChat = httpsCallable(functions, 'assistantChat')
     const response = await assistantChat({
-      message: content,
+      message: effectiveQuestion,
       context: operationalContext,
       history: conversationHistory.filter((message) => message.role !== 'system'),
     }) as { data?: { answer?: string } }
@@ -1257,7 +1452,7 @@ const sendMessage = async () => {
           <i class="fas fa-paper-plane"></i>
         </button>
       </div>
-      <p class="mx-auto mt-2 max-w-4xl text-center text-[10px] leading-4 text-[var(--shell-muted)]">Las respuestas se basan en los datos autorizados de tu zona. Verifica la información antes de confirmar cambios.</p>
+      <p class="mx-auto mt-2 max-w-4xl text-center text-[10px] leading-4 text-[var(--shell-muted)]">Gemini de Google procesa tu pregunta y el contexto operativo mínimo. SISFUMI filtra del contexto correos, teléfonos, direcciones e identificaciones, y redacta algunos patrones de correo, celular e identificación escritos en la pregunta. En el nivel gratuito, Google puede usar solicitudes y respuestas para mejorar sus productos; evita escribir datos personales sensibles. Tus conversaciones se guardan hasta que las elimines desde el historial. Verifica la información antes de confirmar cambios. <a class="underline" href="https://ai.google.dev/gemini-api/docs/pricing" target="_blank" rel="noopener noreferrer">Ver condiciones de Gemini</a></p>
     </form>
     </main>
   </section>

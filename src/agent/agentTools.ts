@@ -488,51 +488,71 @@ export async function getAgentEntityContext(question: string) {
   return getTechnicianContext(technician)
 }
 
-const addDays = (date: Date, days: number) => {
+const bogotaDateParts = (date = new Date()) => {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Bogota',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date)
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]))
+  return { year: Number(values.year), month: Number(values.month), day: Number(values.day) }
+}
+
+const bogotaMidnight = (year: number, month: number, day: number) =>
+  new Date(Date.UTC(year, month - 1, day, 5))
+
+const addUtcDays = (date: Date, days: number) => {
   const result = new Date(date)
-  result.setDate(result.getDate() + days)
+  result.setUTCDate(result.getUTCDate() + days)
   return result
 }
 
 const getPlanningDateRange = (question: string) => {
-  const now = new Date()
-  const start = new Date(now)
-  start.setHours(0, 0, 0, 0)
-  const normalized = question.toLowerCase()
+  const today = bogotaDateParts()
+  const start = bogotaMidnight(today.year, today.month, today.day)
+  const normalized = question.toLocaleLowerCase('es-CO')
   let end: Date | null = null
 
   if (normalized.includes('pasado mañana') || normalized.includes('pasado manana')) {
-    start.setDate(start.getDate() + 2)
-    end = addDays(start, 1)
+    start.setUTCDate(start.getUTCDate() + 2)
+    end = addUtcDays(start, 1)
   } else if (normalized.includes('mañana') || normalized.includes('manana')) {
-    start.setDate(start.getDate() + 1)
-    end = addDays(start, 1)
+    start.setUTCDate(start.getUTCDate() + 1)
+    end = addUtcDays(start, 1)
   } else if (normalized.includes('hoy')) {
-    end = addDays(start, 1)
+    end = addUtcDays(start, 1)
   } else if (normalized.includes('esta semana')) {
-    end = addDays(start, 7)
+    const daysSinceMonday = (start.getUTCDay() + 6) % 7
+    start.setUTCDate(start.getUTCDate() - daysSinceMonday)
+    end = addUtcDays(start, 7)
   } else if (normalized.includes('próxima semana') || normalized.includes('proxima semana')) {
-    start.setDate(start.getDate() + 7)
-    end = addDays(start, 7)
+    const daysUntilNextMonday = 7 - ((start.getUTCDay() + 6) % 7)
+    start.setUTCDate(start.getUTCDate() + daysUntilNextMonday)
+    end = addUtcDays(start, 7)
   } else if (normalized.includes('este mes')) {
-    end = new Date(start.getFullYear(), start.getMonth() + 1, 1)
+    start.setUTCDate(1)
+    end = bogotaMidnight(start.getUTCFullYear(), start.getUTCMonth() + 2, 1)
   } else {
     const match = normalized.match(/(\d{1,2})\s+de\s+(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)/)
     if (!match) return null
     const months = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre']
-    start.setMonth(months.indexOf(match[2] || ''), Number(match[1]))
-    end = addDays(start, 1)
+    start.setUTCFullYear(today.year, months.indexOf(match[2] || ''), Number(match[1]))
+    end = addUtcDays(start, 1)
   }
 
   return { startDateISO: start.toISOString(), endDateISO: end.toISOString() }
 }
 
-export async function getPlanningContext(question: string) {
-  if (!isPlanningQuestion(question)) {
+export async function getPlanningContext(
+  question: string,
+  resolvedRange?: { startDateISO: string; endDateISO: string } | null,
+) {
+  if (!isPlanningQuestion(question) && !resolvedRange) {
     return null
   }
 
-  const dateRange = getPlanningDateRange(question)
+  const dateRange = resolvedRange || getPlanningDateRange(question)
   if (!dateRange) return null
 
   const planningFn = httpsCallable(functions, 'getConsolidatedPlanningData')
