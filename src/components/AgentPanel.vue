@@ -111,6 +111,19 @@ type Conversation = {
   archived?: boolean
 }
 
+type AssistantRescheduleDraft = {
+  visitId: string
+  label: string
+  currentDateTime: string
+  technicians: string[]
+}
+
+type AssistantReschedulePreview = {
+  visitId: string
+  proposedDateTime: string
+  conflictingTechnicians: string[]
+}
+
 const authStore = useAuthStore()
 const dashboardStore = useDashboardStore()
 const theme = useStorage('sisfumi-theme', 'light')
@@ -122,7 +135,7 @@ const messagesContainer = ref<HTMLElement | null>(null)
 const welcomeMessage: ChatMessage = {
   role: 'assistant',
   content:
-    'Hola. Soy el asistente de SISFUMI. Puedo ayudarte a entender la aplicación y analizar los indicadores autorizados de tu operación.',
+    'Hola. Soy el asistente de SISFUMI. Puedo ayudarte a consultar tu operación y preparar asignaciones o reprogramaciones para que revises y confirmes cada cambio.',
 }
 const messages = ref<ChatMessage[]>([welcomeMessage])
 const conversations = ref<Conversation[]>([])
@@ -134,6 +147,13 @@ const selectedAssignments = ref<Record<string, string>>({})
 const selectedAssignmentLabels = ref<Record<string, string>>({})
 const reviewSelection = ref<Array<{ key: string; visit: string; technician: string }>>([])
 const isConfirmingAssignments = ref(false)
+const rescheduleDraft = ref<AssistantRescheduleDraft | null>(null)
+const rescheduleDateTime = ref('')
+const reschedulePreview = ref<AssistantReschedulePreview | null>(null)
+const rescheduleError = ref('')
+const isPreviewingReschedule = ref(false)
+const isConfirmingReschedule = ref(false)
+const rescheduleRequestId = ref(0)
 
 const getConversationsRef = () => authStore.user?.uid
   ? collection(db, 'users', authStore.user.uid, 'agent_conversations')
@@ -229,6 +249,10 @@ onMounted(() => {
 })
 
 const canSend = computed(() => input.value.trim().length > 0 && !isLoading.value)
+const canEditPlanning = computed(() =>
+  ['Administrador', 'Jefe', 'Coordinador Nacional', 'Coordinador Valle', 'Coordinador Norte de Santander']
+    .includes(authStore.userRole || '') && authStore.canAccess('planeacion', 'edit'),
+)
 
 const getRecentConversation = (): AssistantMessage[] =>
   messages.value
@@ -250,13 +274,13 @@ const resultKindLabel = (kind: NonNullable<ChatMessage['resultKind']>) => ({
 }[kind])
 
 const resultKindClass = (kind: NonNullable<ChatMessage['resultKind']>) => ({
-  fact: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700',
-  calculation: 'border-blue-500/30 bg-blue-500/10 text-blue-700',
-  recommendation: 'border-violet-500/30 bg-violet-500/10 text-violet-700',
-  mixed: 'border-indigo-500/30 bg-indigo-500/10 text-indigo-700',
-  partial: 'border-amber-500/30 bg-amber-500/10 text-amber-800',
-  insufficient: 'border-rose-500/30 bg-rose-500/10 text-rose-700',
-  guidance: 'border-gray-500/30 bg-gray-500/10 text-gray-600',
+  fact: 'assistant-result-fact',
+  calculation: 'assistant-result-calculation',
+  recommendation: 'assistant-result-recommendation',
+  mixed: 'assistant-result-mixed',
+  partial: 'assistant-result-partial',
+  insufficient: 'assistant-result-insufficient',
+  guidance: 'assistant-result-guidance',
 }[kind])
 
 const getConversationSummary = () => {
@@ -358,6 +382,7 @@ const createConversation = async () => {
   input.value = ''
   error.value = ''
   cancelSelection()
+  cancelRescheduleDraft()
   isHistoryOpen.value = false
   await scrollToBottom()
 }
@@ -371,6 +396,7 @@ const selectConversation = async (conversationId: string) => {
   input.value = ''
   error.value = ''
   cancelSelection()
+  cancelRescheduleDraft()
   isHistoryOpen.value = false
   await scrollToBottom()
 }
@@ -592,6 +618,167 @@ const confirmAssignments = async () => {
     }
   } finally {
     isConfirmingAssignments.value = false
+  }
+}
+
+const dateFromAssistantValue = (value: unknown): Date | null => {
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value
+  if (value && typeof value === 'object') {
+    const timestamp = value as { toDate?: () => Date; seconds?: number; nanoseconds?: number }
+    if (typeof timestamp.toDate === 'function') {
+      const date = timestamp.toDate()
+      return Number.isNaN(date.getTime()) ? null : date
+    }
+    if (typeof timestamp.seconds === 'number') {
+      const date = new Date(timestamp.seconds * 1000 + (timestamp.nanoseconds || 0) / 1_000_000)
+      return Number.isNaN(date.getTime()) ? null : date
+    }
+  }
+  if (typeof value !== 'string' && typeof value !== 'number') return null
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? null : date
+}
+
+const formatBogotaDateTimeInput = (date: Date) => {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Bogota',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }).formatToParts(date)
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]))
+  return `${values.year}-${values.month}-${values.day}T${values.hour}:${values.minute}`
+}
+
+const formatAssistantDateTime = (value: string) => {
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return value
+  return new Intl.DateTimeFormat('es-CO', {
+    dateStyle: 'medium', timeStyle: 'short', timeZone: 'America/Bogota',
+  }).format(date)
+}
+
+const cancelRescheduleDraft = () => {
+  rescheduleRequestId.value += 1
+  rescheduleDraft.value = null
+  rescheduleDateTime.value = ''
+  reschedulePreview.value = null
+  rescheduleError.value = ''
+  isPreviewingReschedule.value = false
+}
+
+const beginReschedule = (visit: Record<string, unknown>) => {
+  if (!canEditPlanning.value) return
+  rescheduleRequestId.value += 1
+  isPreviewingReschedule.value = false
+  const visitId = typeof visit.id === 'string' ? visit.id : ''
+  const status = String(visit.estado || visit.estado_visita || '')
+  const currentDate = dateFromAssistantValue(visit.fecha_visita)
+  if (!visitId || status !== 'Programada' || !currentDate) {
+    rescheduleError.value = 'Solo se pueden preparar cambios para visitas programadas con fecha válida.'
+    return
+  }
+  const assigned = Array.isArray(visit.fumigadores_asignados)
+    ? visit.fumigadores_asignados.filter((name): name is string => typeof name === 'string')
+    : typeof visit.fumigadores_asignados === 'string' ? [visit.fumigadores_asignados] : []
+  rescheduleDraft.value = {
+    visitId,
+    label: `${String(visit.cliente || visit.nombre_cliente || 'Visita')} · ${String(visit.sucursal || 'Sucursal sin dato')}`,
+    currentDateTime: currentDate.toISOString(),
+    technicians: assigned,
+  }
+  rescheduleDateTime.value = formatBogotaDateTimeInput(currentDate)
+  reschedulePreview.value = null
+  rescheduleError.value = ''
+}
+
+const clearReschedulePreview = () => {
+  reschedulePreview.value = null
+  rescheduleError.value = ''
+}
+
+const previewReschedule = async () => {
+  const draft = rescheduleDraft.value
+  if (!draft || isPreviewingReschedule.value) return
+  if (!rescheduleDateTime.value) {
+    rescheduleError.value = 'Selecciona una nueva fecha y hora en horario de Bogotá.'
+    return
+  }
+
+  // datetime-local no incluye zona horaria; esta entrada se interpreta explícitamente como America/Bogota (UTC-5).
+  const proposedDate = new Date(`${rescheduleDateTime.value}:00-05:00`)
+  if (Number.isNaN(proposedDate.getTime()) || proposedDate <= new Date()) {
+    rescheduleError.value = 'La nueva fecha y hora debe ser válida y futura.'
+    return
+  }
+  if (proposedDate.toISOString() === draft.currentDateTime) {
+    rescheduleError.value = 'La nueva fecha y hora debe ser distinta a la actual.'
+    return
+  }
+
+  const requestId = ++rescheduleRequestId.value
+  isPreviewingReschedule.value = true
+  rescheduleError.value = ''
+  reschedulePreview.value = null
+  try {
+    const previewFn = httpsCallable(functions, 'previewAssistantReschedule')
+    const result = await previewFn({
+      visitId: draft.visitId,
+      newDateTime: proposedDate.toISOString(),
+      expectedDateTime: draft.currentDateTime,
+    }) as { data?: { proposedDateTime?: string; conflictingTechnicians?: string[] } }
+    if (requestId !== rescheduleRequestId.value || !rescheduleDraft.value) return
+    const confirmedDate = result.data?.proposedDateTime
+    if (!confirmedDate) throw new Error('No se recibió una vista previa válida del servidor.')
+    reschedulePreview.value = {
+      visitId: draft.visitId,
+      proposedDateTime: confirmedDate,
+      conflictingTechnicians: Array.isArray(result.data?.conflictingTechnicians)
+        ? result.data.conflictingTechnicians
+        : [],
+    }
+  } catch (requestError) {
+    if (requestId !== rescheduleRequestId.value) return
+    rescheduleError.value = requestError instanceof Error
+      ? requestError.message
+      : 'No se pudo revisar el impacto en la agenda.'
+  } finally {
+    if (requestId === rescheduleRequestId.value) isPreviewingReschedule.value = false
+  }
+}
+
+const confirmReschedule = async () => {
+  const draft = rescheduleDraft.value
+  const preview = reschedulePreview.value
+  if (!draft || !preview || preview.visitId !== draft.visitId || preview.conflictingTechnicians.length || isConfirmingReschedule.value) return
+  if (!canEditPlanning.value) {
+    rescheduleError.value = 'Tu usuario no tiene permiso para editar la Planeación.'
+    return
+  }
+  if (!window.confirm(`¿Confirmas reprogramar ${draft.label} al ${formatAssistantDateTime(preview.proposedDateTime)}?`)) return
+
+  isConfirmingReschedule.value = true
+  rescheduleError.value = ''
+  try {
+    const confirmFn = httpsCallable(functions, 'confirmAssistantReschedule')
+    const result = await confirmFn({
+      visitId: draft.visitId,
+      newDateTime: preview.proposedDateTime,
+      expectedDateTime: draft.currentDateTime,
+    }) as { data?: { message?: string } }
+    await appendAssistantMessage({
+      role: 'assistant',
+      content: `${result.data?.message || 'Reprogramación confirmada.'} Nueva fecha: ${formatAssistantDateTime(preview.proposedDateTime)}. La confirmación quedó registrada en auditoría.`,
+      sourceLabel: 'Planeación · reprogramación confirmada',
+      resultKind: 'fact',
+      conversationMemory: { decisions: [`Reprogramación confirmada para ${draft.label}: ${formatAssistantDateTime(preview.proposedDateTime)}.`] },
+    })
+    cancelRescheduleDraft()
+  } catch (requestError) {
+    rescheduleError.value = requestError instanceof Error
+      ? requestError.message
+      : 'No se pudo confirmar la reprogramación.'
+  } finally {
+    isConfirmingReschedule.value = false
   }
 }
 
@@ -1374,6 +1561,8 @@ const sendMessage = async () => {
       await appendAssistantMessage({
         role: 'assistant',
         content: intent.clarifyingQuestion || '¿Me das un poco más de detalle para consultar la información correcta?',
+        sourceLabel: 'SISFUMI · aclaración',
+        resultKind: 'insufficient',
       })
       return
     }
@@ -1729,6 +1918,47 @@ const sendMessage = async () => {
                 Sucursal: {{ visit.sucursal || 'Sucursal sin dato' }}
               </p>
               <p v-if="visit.zona" class="text-xs text-gray-500">{{ visit.zona }}</p>
+              <button v-if="canEditPlanning && visit.id && visit.estado === 'Programada' && rescheduleDraft?.visitId !== visit.id"
+                type="button" class="mt-3 rounded border border-red-500/40 px-3 py-1.5 text-xs font-semibold text-red-200 transition hover:bg-red-500/10"
+                @click="beginReschedule(visit)">
+                Preparar reprogramación
+              </button>
+              <div v-if="rescheduleDraft?.visitId === visit.id" class="mt-3 rounded-md border border-blue-400/30 bg-blue-400/10 p-3">
+                <p class="text-xs font-semibold text-blue-100">Borrador · {{ rescheduleDraft?.label }}</p>
+                <p class="mt-1 text-[11px] text-gray-300">Actual: {{ formatAssistantDateTime(rescheduleDraft?.currentDateTime || '') }}</p>
+                <label class="mt-3 block text-xs font-medium text-gray-200" :for="`reschedule-${rescheduleDraft?.visitId}`">
+                  Nueva fecha y hora · Bogotá
+                </label>
+                <input :id="`reschedule-${rescheduleDraft?.visitId}`" v-model="rescheduleDateTime" type="datetime-local"
+                  class="mt-1 w-full rounded border border-white/15 bg-black/30 px-2 py-2 text-xs text-white"
+                  :disabled="isPreviewingReschedule || isConfirmingReschedule" @input="clearReschedulePreview">
+                <div class="mt-2 flex flex-wrap gap-2">
+                  <button type="button" class="rounded bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
+                    :disabled="isPreviewingReschedule || isConfirmingReschedule" @click="previewReschedule">
+                    {{ isPreviewingReschedule ? 'Revisando agenda…' : 'Ver vista previa' }}
+                  </button>
+                  <button type="button" class="rounded border border-white/20 px-3 py-1.5 text-xs text-gray-200 disabled:opacity-50"
+                    :disabled="isPreviewingReschedule || isConfirmingReschedule" @click="cancelRescheduleDraft">
+                    Descartar borrador
+                  </button>
+                </div>
+                <div v-if="reschedulePreview?.visitId === visit.id" class="mt-3 rounded border border-white/10 bg-black/20 p-2 text-xs text-gray-200">
+                  <p><strong>Vista previa:</strong> {{ formatAssistantDateTime(rescheduleDraft?.currentDateTime || '') }} → {{ formatAssistantDateTime(reschedulePreview?.proposedDateTime || '') }}</p>
+                  <p v-if="reschedulePreview?.conflictingTechnicians.length" class="mt-2 text-red-300">
+                    Cruces detectados para: {{ reschedulePreview?.conflictingTechnicians.join(', ') }}. Ajusta el horario antes de confirmar.
+                  </p>
+                  <p v-else-if="rescheduleDraft?.technicians.length" class="mt-2 text-emerald-300">
+                    No se detectaron cruces para {{ rescheduleDraft?.technicians.join(', ') }}. El servidor volverá a validar al confirmar.
+                  </p>
+                  <p v-else class="mt-2 text-amber-200">La visita no tiene técnico asignado; no se evaluaron cruces de personal.</p>
+                  <button type="button" class="mt-3 rounded bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
+                    :disabled="isConfirmingReschedule || Boolean(reschedulePreview?.conflictingTechnicians.length) || !canEditPlanning"
+                    @click="confirmReschedule">
+                    {{ isConfirmingReschedule ? 'Confirmando…' : 'Confirmar reprogramación' }}
+                  </button>
+                </div>
+                <p v-if="rescheduleError" class="mt-2 text-xs text-red-300" role="alert">{{ rescheduleError }}</p>
+              </div>
             </article>
           </section>
         </template>
@@ -1829,8 +2059,11 @@ const sendMessage = async () => {
           <p class="mb-3 text-xs text-yellow-200">
             Selecciona un técnico disponible por visita. La selección todavía no modifica ninguna visita.
           </p>
+          <p v-if="!canEditPlanning" class="mb-3 text-xs text-gray-400">
+            Tu perfil puede revisar esta propuesta, pero no tiene permiso para confirmar cambios en Planeación.
+          </p>
 
-          <div v-if="Object.keys(selectedAssignments).length"
+          <div v-if="canEditPlanning && Object.keys(selectedAssignments).length"
             class="mb-3 rounded-md border border-blue-400/30 bg-blue-400/10 p-3">
             <p class="text-xs font-semibold text-blue-200">
               {{ Object.keys(selectedAssignments).length }} selección(es) preparada(s)
@@ -1849,7 +2082,7 @@ const sendMessage = async () => {
             </div>
           </div>
 
-          <div v-if="reviewSelection.length" class="mb-3 rounded-md border border-yellow-400/30 bg-yellow-400/10 p-3">
+          <div v-if="canEditPlanning && reviewSelection.length" class="mb-3 rounded-md border border-yellow-400/30 bg-yellow-400/10 p-3">
             <p class="text-xs font-semibold text-yellow-100">Revisión antes de confirmar</p>
             <ul class="mt-2 space-y-1 text-xs text-yellow-100">
               <li v-for="selection in reviewSelection" :key="selection.key"
@@ -1909,7 +2142,7 @@ const sendMessage = async () => {
                   class="mt-1 text-xs text-red-200">
                   {{ formatCandidateConflicts(candidate.conflictos) }}
                 </p>
-                <button type="button" class="mt-2 rounded px-2 py-1 text-xs font-semibold transition" :class="selectedAssignments[section.key || section.title] === candidate.tecnico
+                <button v-if="canEditPlanning" type="button" class="mt-2 rounded px-2 py-1 text-xs font-semibold transition" :class="selectedAssignments[section.key || section.title] === candidate.tecnico
                   ? 'bg-emerald-500 text-white'
                   : candidate.tieneConflicto
                     ? 'cursor-not-allowed bg-gray-700 text-gray-400'
@@ -1933,7 +2166,7 @@ const sendMessage = async () => {
         </template>
         <template v-else>{{ message.content }}</template>
         <footer v-if="message.role === 'assistant' && message.queriedAt" class="assistant-message-meta mt-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-[var(--shell-border)] pt-2 text-[10px] text-[var(--shell-muted)]">
-          <span v-if="message.resultKind" class="rounded-full border px-2 py-0.5 font-semibold" :class="resultKindClass(message.resultKind)">{{ resultKindLabel(message.resultKind) }}</span>
+          <span v-if="message.resultKind" class="assistant-result-badge rounded-full border px-2 py-0.5 font-semibold" :class="resultKindClass(message.resultKind)">{{ resultKindLabel(message.resultKind) }}</span>
           <span><i class="fas fa-database mr-1.5"></i>{{ message.sourceLabel }}</span>
           <time :datetime="message.queriedAt">Consultado {{ formatQueryTime(message.queriedAt) }}</time>
           <span v-if="message.resultNote" class="w-full text-amber-700">{{ message.resultNote }}</span>
@@ -1968,7 +2201,7 @@ const sendMessage = async () => {
           <i class="fas fa-paper-plane"></i>
         </button>
       </div>
-      <p class="mx-auto mt-2 max-w-4xl text-center text-[10px] leading-4 text-[var(--shell-muted)]">Gemini de Google procesa tu pregunta y el contexto operativo mínimo. SISFUMI filtra del contexto correos, teléfonos, direcciones e identificaciones, y redacta algunos patrones de correo, celular e identificación escritos en la pregunta. En el nivel gratuito, Google puede usar solicitudes y respuestas para mejorar sus productos; evita escribir datos personales sensibles. Tus conversaciones se guardan hasta que las elimines desde el historial. Verifica la información antes de confirmar cambios. <a class="underline" href="https://ai.google.dev/gemini-api/docs/pricing" target="_blank" rel="noopener noreferrer">Ver condiciones de Gemini</a></p>
+      <p class="mx-auto mt-2 max-w-4xl text-center text-[10px] leading-4 text-[var(--shell-muted)]">Gemini de Google procesa tu pregunta, las preguntas recientes y, en conversaciones largas, un resumen breve de preguntas, resultados y decisiones previas, además del contexto operativo mínimo. SISFUMI filtra del contexto correos, teléfonos, direcciones e identificaciones, y redacta algunos patrones de correo, celular e identificación escritos en la pregunta. En el nivel gratuito, Google puede usar solicitudes y respuestas para mejorar sus productos; evita escribir datos personales sensibles. Tus conversaciones se guardan hasta que las elimines desde el historial. Verifica la información antes de confirmar cambios. <a class="underline" href="https://ai.google.dev/gemini-api/docs/pricing" target="_blank" rel="noopener noreferrer">Ver condiciones de Gemini</a></p>
     </form>
     </main>
   </section>
@@ -2000,6 +2233,26 @@ const sendMessage = async () => {
   border-color: rgb(184 0 11 / 16%);
   background: rgb(184 0 11 / 7%);
 }
+
+.assistant-result-badge {
+  font-size: 0.625rem;
+}
+
+.assistant-result-fact { color: #166534; border-color: rgb(22 101 52 / 24%); background: rgb(34 197 94 / 8%); }
+.assistant-result-calculation { color: #1d4ed8; border-color: rgb(29 78 216 / 24%); background: rgb(59 130 246 / 8%); }
+.assistant-result-recommendation { color: #6b21a8; border-color: rgb(107 33 168 / 24%); background: rgb(168 85 247 / 8%); }
+.assistant-result-mixed { color: #3730a3; border-color: rgb(55 48 163 / 24%); background: rgb(99 102 241 / 8%); }
+.assistant-result-partial { color: #92400e; border-color: rgb(146 64 14 / 24%); background: rgb(245 158 11 / 8%); }
+.assistant-result-insufficient { color: #9f1239; border-color: rgb(159 18 57 / 24%); background: rgb(244 63 94 / 8%); }
+.assistant-result-guidance { color: #4b5563; border-color: rgb(75 85 99 / 24%); background: rgb(107 114 128 / 8%); }
+
+[data-theme='dark'] .assistant-result-fact { color: #86efac; }
+[data-theme='dark'] .assistant-result-calculation { color: #93c5fd; }
+[data-theme='dark'] .assistant-result-recommendation { color: #d8b4fe; }
+[data-theme='dark'] .assistant-result-mixed { color: #c7d2fe; }
+[data-theme='dark'] .assistant-result-partial { color: #fcd34d; }
+[data-theme='dark'] .assistant-result-insufficient { color: #fda4af; }
+[data-theme='dark'] .assistant-result-guidance { color: #d1d5db; }
 
 .assistant-icon-button,
 .assistant-toolbar-button,

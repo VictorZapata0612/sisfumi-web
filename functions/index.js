@@ -737,6 +737,10 @@ exports.assistantChat = onCall(
     } catch (_error) {
       parsedAnswer = null
     }
+    if (parsedAnswer && typeof parsedAnswer.answer !== 'string') {
+      logger.error('Gemini devolvió una respuesta JSON sin answer válido.')
+      throw new HttpsError('internal', 'Gemini devolvió una respuesta estructurada inválida.')
+    }
     const answer = typeof parsedAnswer?.answer === 'string' ? parsedAnswer.answer : generatedText
     const evidenceStatus = ['supported', 'partial', 'insufficient'].includes(parsedAnswer?.evidenceStatus)
       ? parsedAnswer.evidenceStatus
@@ -5600,7 +5604,193 @@ exports.batchAssignVisits = protectedCall('planeacion', 'edit', { cors: true }, 
   return { message: `${refs.length} visitas asignadas correctamente.` }
 })
 
-exports.confirmAssistantAssignments = onCall({ cors: true }, async (request) => {
+const ASSISTANT_RESCHEDULE_MAX_SCAN = 500
+const ASSISTANT_RESCHEDULE_MAX_DURATION_MINUTES = 24 * 60
+
+function getAssistantVisitDate(value) {
+  if (value === null || value === undefined || value === '') return null
+  const date = value?.toDate ? value.toDate() : new Date(value)
+  return Number.isNaN(date.getTime()) ? null : date
+}
+
+function parseAssistantRescheduleDateTime(value, label) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) {
+    throw new HttpsError('invalid-argument', `${label} debe incluir fecha, hora y zona horaria.`)
+  }
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime()) || date.toISOString() !== value) {
+    throw new HttpsError('invalid-argument', `${label} no es una fecha válida.`)
+  }
+  return date
+}
+
+async function getAssistantRescheduleConflicts(readQuery, visitId, visitData, proposedDate) {
+  const assignedTechnicians = Array.isArray(visitData.fumigadores_asignados)
+    ? [...new Set(visitData.fumigadores_asignados.filter((name) => typeof name === 'string' && name.trim()))]
+    : []
+  if (!assignedTechnicians.length) return []
+
+  const duration = Number(visitData.duracion_minutos) || 60
+  if (duration <= 0 || duration > ASSISTANT_RESCHEDULE_MAX_DURATION_MINUTES) {
+    throw new HttpsError('failed-precondition', 'No se puede validar el cruce porque la duración de la visita no es válida.')
+  }
+
+  const scanStart = new Date(proposedDate.getTime() - ASSISTANT_RESCHEDULE_MAX_DURATION_MINUTES * 60 * 1000)
+  const scanEnd = new Date(proposedDate.getTime() + duration * 60 * 1000)
+  const query = db.collection('visitas')
+    .where('fecha_visita', '>=', scanStart)
+    .where('fecha_visita', '<=', scanEnd)
+    .limit(ASSISTANT_RESCHEDULE_MAX_SCAN + 1)
+  const snapshot = await readQuery(query)
+  if (snapshot.size > ASSISTANT_RESCHEDULE_MAX_SCAN) {
+    throw new HttpsError('resource-exhausted', 'Hay demasiadas visitas en ese rango para validar los cruces con seguridad. Usa Planeación para reprogramar.')
+  }
+
+  const conflictingTechnicians = new Set()
+  const proposedEnd = new Date(proposedDate.getTime() + duration * 60 * 1000)
+  snapshot.docs.forEach((scheduledDoc) => {
+    if (scheduledDoc.id === visitId) return
+    const scheduled = scheduledDoc.data()
+    if (['Realizada', 'Cancelada'].includes(scheduled.estado_visita)) return
+    const scheduledDate = getAssistantVisitDate(scheduled.fecha_visita)
+    if (!scheduledDate) return
+    const scheduledDuration = Number(scheduled.duracion_minutos) || 60
+    const scheduledTechnicians = Array.isArray(scheduled.fumigadores_asignados)
+      ? scheduled.fumigadores_asignados
+      : []
+    const sharedTechnicians = assignedTechnicians.filter((technician) => scheduledTechnicians.includes(technician))
+    if (!sharedTechnicians.length) return
+    if (scheduledDuration <= 0 || scheduledDuration > ASSISTANT_RESCHEDULE_MAX_DURATION_MINUTES) {
+      throw new HttpsError('failed-precondition', 'No se puede validar el cruce porque otra visita del técnico tiene una duración inválida.')
+    }
+    const scheduledEnd = new Date(scheduledDate.getTime() + scheduledDuration * 60 * 1000)
+    if (proposedDate >= scheduledEnd || scheduledDate >= proposedEnd) return
+    sharedTechnicians.forEach((technician) => conflictingTechnicians.add(technician))
+  })
+
+  return [...conflictingTechnicians]
+}
+
+exports.previewAssistantReschedule = protectedCall('planeacion', 'edit', { cors: true }, async (request) => {
+  assertVisitManager(request)
+  const { visitId, newDateTime, expectedDateTime } = request.data || {}
+  if (typeof visitId !== 'string' || !visitId.trim() || visitId.includes('/')) {
+    throw new HttpsError('invalid-argument', 'Se requiere un ID de visita válido.')
+  }
+
+  const proposedDate = parseAssistantRescheduleDateTime(newDateTime, 'La nueva fecha')
+  const expectedDate = parseAssistantRescheduleDateTime(expectedDateTime, 'La fecha actual')
+  if (proposedDate <= new Date()) {
+    throw new HttpsError('invalid-argument', 'La nueva fecha y hora debe estar en el futuro.')
+  }
+
+  const { data: visitData } = await getAuthorizedVisit(request, visitId)
+  const currentDate = getAssistantVisitDate(visitData.fecha_visita)
+  if (visitData.estado_visita !== 'Programada') {
+    throw new HttpsError('failed-precondition', 'Solo se pueden reprogramar visitas en estado Programada.')
+  }
+  if (!currentDate || currentDate.getTime() !== expectedDate.getTime()) {
+    throw new HttpsError('failed-precondition', 'La fecha actual de la visita cambió. Actualiza la agenda y prepara el cambio nuevamente.')
+  }
+  if (currentDate.getTime() === proposedDate.getTime()) {
+    throw new HttpsError('invalid-argument', 'La nueva fecha debe ser distinta a la actual.')
+  }
+
+  const conflictingTechnicians = await getAssistantRescheduleConflicts(
+    (query) => query.get(),
+    visitId,
+    visitData,
+    proposedDate,
+  )
+  return {
+    visitId,
+    currentDateTime: currentDate.toISOString(),
+    proposedDateTime: proposedDate.toISOString(),
+    conflictingTechnicians,
+  }
+})
+
+exports.confirmAssistantReschedule = protectedCall('planeacion', 'edit', { cors: true }, async (request) => {
+  assertVisitManager(request)
+  const { visitId, newDateTime, expectedDateTime } = request.data || {}
+  if (typeof visitId !== 'string' || !visitId.trim() || visitId.includes('/')) {
+    throw new HttpsError('invalid-argument', 'Se requiere un ID de visita válido.')
+  }
+
+  const proposedDate = parseAssistantRescheduleDateTime(newDateTime, 'La nueva fecha')
+  const expectedDate = parseAssistantRescheduleDateTime(expectedDateTime, 'La fecha actual')
+  if (proposedDate <= new Date()) {
+    throw new HttpsError('invalid-argument', 'La nueva fecha y hora debe estar en el futuro.')
+  }
+
+  try {
+    const visitRef = db.collection('visitas').doc(visitId)
+    const userEmail = request.auth.token?.email || 'Desconocido'
+    const userRole = request.auth.token?.role || 'Usuario'
+    const result = await db.runTransaction(async (transaction) => {
+      const visitSnapshot = await transaction.get(visitRef)
+      if (!visitSnapshot.exists) throw new HttpsError('not-found', 'La visita ya no existe.')
+      const visitData = visitSnapshot.data()
+      assertVisitZoneAccess(request, visitData)
+      if (visitData.estado_visita !== 'Programada') {
+        throw new HttpsError('failed-precondition', 'Solo se pueden reprogramar visitas en estado Programada.')
+      }
+
+      const currentDate = getAssistantVisitDate(visitData.fecha_visita)
+      if (!currentDate || currentDate.getTime() !== expectedDate.getTime()) {
+        throw new HttpsError('failed-precondition', 'La fecha actual de la visita cambió. Actualiza la agenda y prepara el cambio nuevamente.')
+      }
+      if (currentDate.getTime() === proposedDate.getTime()) {
+        throw new HttpsError('invalid-argument', 'La nueva fecha debe ser distinta a la actual.')
+      }
+
+      const conflictingTechnicians = await getAssistantRescheduleConflicts(
+        (query) => transaction.get(query),
+        visitId,
+        visitData,
+        proposedDate,
+      )
+      if (conflictingTechnicians.length) {
+        throw new HttpsError('failed-precondition', `El nuevo horario genera cruces para: ${conflictingTechnicians.join(', ')}.`)
+      }
+
+      const auditRef = db.collection('audit_logs').doc()
+      transaction.update(visitRef, {
+        fecha_visita: admin.firestore.Timestamp.fromDate(proposedDate),
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedBy: request.auth.uid,
+      })
+      transaction.set(auditRef, {
+        action: 'AI_ASSISTANT_RESCHEDULE',
+        details: `El usuario confirmó desde el Asistente SISFUMI la reprogramación de una visita${visitData.nombre_cliente ? ` de ${visitData.nombre_cliente}` : ''}.`,
+        performedBy: request.auth.uid,
+        performerEmail: userEmail,
+        adminEmail: userEmail,
+        confirmedBy: { uid: request.auth.uid, email: userEmail, role: userRole },
+        targetData: JSON.stringify({
+          visitId,
+          client: visitData.nombre_cliente || null,
+          zone: visitData.zona || null,
+          changes: [{ field: 'fecha_visita', before: currentDate.toISOString(), after: proposedDate.toISOString() }],
+        }),
+        changes: [{ field: 'fecha_visita', before: currentDate.toISOString(), after: proposedDate.toISOString() }],
+        timestamp: admin.firestore.FieldValue.serverTimestamp(),
+        userAgent: request.rawRequest?.headers['user-agent'] || 'Assistant UI',
+      })
+
+      return { currentDateTime: currentDate.toISOString(), proposedDateTime: proposedDate.toISOString() }
+    })
+
+    logger.info('Reprogramación confirmada desde el asistente', { uid: request.auth.uid, visitId })
+    return { ...result, message: 'La visita se reprogramó y quedó registrada en auditoría.' }
+  } catch (error) {
+    logger.error('Error en confirmAssistantReschedule:', error)
+    if (error instanceof HttpsError) throw error
+    throw new HttpsError('internal', 'No se pudo confirmar la reprogramación. Actualiza la agenda e inténtalo nuevamente.')
+  }
+})
+
+exports.confirmAssistantAssignments = protectedCall('planeacion', 'edit', { cors: true }, async (request) => {
   assertRole(request, CLIENT_MANAGER_ROLES)
   const assignments = request.data?.assignments
 
@@ -5613,6 +5803,7 @@ exports.confirmAssistantAssignments = onCall({ cors: true }, async (request) => 
         !assignment ||
         typeof assignment.visitId !== 'string' ||
         !assignment.visitId ||
+        assignment.visitId.includes('/') ||
         typeof assignment.technician !== 'string' ||
         !assignment.technician,
     )
@@ -5676,8 +5867,8 @@ exports.confirmAssistantAssignments = onCall({ cors: true }, async (request) => 
         if (!isGlobal && userZone && visitData.zona !== userZone) {
           throw new HttpsError('permission-denied', 'No puedes asignar visitas fuera de tu zona.')
         }
-        if (visitData.estado_visita === 'Realizada' || visitData.estado_visita === 'Cancelada') {
-          throw new HttpsError('failed-precondition', `La visita del cliente ${visitData.nombre_cliente} ya no está activa.`)
+        if (visitData.estado_visita !== 'Programada') {
+          throw new HttpsError('failed-precondition', `La visita del cliente ${visitData.nombre_cliente} ya no está en estado Programada.`)
         }
         if (Array.isArray(visitData.fumigadores_asignados) && visitData.fumigadores_asignados.length > 0) {
           throw new HttpsError('failed-precondition', `La visita de ${visitData.nombre_cliente} ya fue asignada a otro técnico.`)
@@ -5751,23 +5942,39 @@ exports.confirmAssistantAssignments = onCall({ cors: true }, async (request) => 
       for (const [visitId, technician] of uniqueAssignments) {
         transaction.update(db.collection('visitas').doc(visitId), {
           fumigadores_asignados: [technician],
+          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
           updatedBy: request.auth.uid,
           estado_visita: 'Programada',
         })
       }
 
-      // 6. Registro de Auditoría Unificado (Integración Fase 5)
+      // 6. Registrar actor y valores anteriores/nuevos para cada cambio confirmado.
       const auditRef = db.collection('audit_logs').doc()
       const userEmail = request.auth.token?.email || 'Desconocido'
+      const assignmentChanges = [...uniqueAssignments].map(([visitId, technician]) => {
+        const previous = visitDataById.get(visitId)
+        return {
+          visitId,
+          client: previous.nombre_cliente || null,
+          zone: previous.zona || null,
+          before: {
+            technicians: Array.isArray(previous.fumigadores_asignados) ? previous.fumigadores_asignados : [],
+            status: previous.estado_visita || null,
+          },
+          after: { technicians: [technician], status: 'Programada' },
+        }
+      })
       transaction.set(auditRef, {
         action: 'AI_ASSISTANT_ASSIGNMENT',
-        details: `El Asistente IA asignó ${uniqueAssignments.size} visita(s).`,
+        details: `El usuario confirmó desde el Asistente SISFUMI ${uniqueAssignments.size} asignación(es).`,
         performedBy: request.auth.uid,
         performerEmail: userEmail,
-        adminEmail: userEmail, // Para que aparezca en el panel de auditoría
+        adminEmail: userEmail,
+        confirmedBy: { uid: request.auth.uid, email: userEmail, role: userRole },
         targetData: JSON.stringify(Object.fromEntries(uniqueAssignments)),
+        changes: assignmentChanges,
         timestamp: admin.firestore.FieldValue.serverTimestamp(),
-        userAgent: request.rawRequest ? request.rawRequest.headers['user-agent'] : 'Internal AI Assistant'
+        userAgent: request.rawRequest?.headers['user-agent'] || 'Assistant UI',
       })
 
       return uniqueAssignments.size
