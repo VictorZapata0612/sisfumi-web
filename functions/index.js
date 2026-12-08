@@ -6014,8 +6014,8 @@ exports.confirmAssistantVisitAction = protectedCall('planeacion', 'edit', { cors
 exports.confirmAssistantBatchComplete = protectedCall('planeacion', 'edit', { cors: true }, async (request) => {
   assertVisitManager(request)
   const items = request.data?.items
-  if (!Array.isArray(items) || items.length < 2 || items.length > 50 || items.some((item) => !item || typeof item.visitId !== 'string' || !item.visitId.trim() || item.visitId.includes('/') || typeof item.note !== 'string' || !item.note.trim() || item.note.length > 2000 || typeof item.expectedDateTime !== 'string' || !Array.isArray(item.expectedTechnicians))) {
-    throw new HttpsError('invalid-argument', 'Envía entre 2 y 50 visitas válidas con un resultado para cada una.')
+  if (!Array.isArray(items) || items.length < 1 || items.length > 50 || items.some((item) => !item || typeof item.visitId !== 'string' || !item.visitId.trim() || item.visitId.includes('/') || typeof item.note !== 'string' || !item.note.trim() || item.note.length > 2000 || typeof item.expectedDateTime !== 'string' || !Array.isArray(item.expectedTechnicians))) {
+    throw new HttpsError('invalid-argument', 'Envía entre 1 y 50 visitas válidas con un resultado para cada una.')
   }
   if (new Set(items.map((item) => item.visitId)).size !== items.length) throw new HttpsError('invalid-argument', 'La selección contiene visitas repetidas.')
   const refs = items.map((item) => db.collection('visitas').doc(item.visitId))
@@ -6057,10 +6057,10 @@ exports.confirmAssistantBatchCancel = protectedCall('planeacion', 'edit', { cors
   assertVisitManager(request)
   const items = request.data?.items
   const reason = typeof request.data?.reason === 'string' ? request.data.reason.trim() : ''
-  if (!Array.isArray(items) || items.length < 2 || items.length > 50 || items.some((item) =>
+  if (!Array.isArray(items) || items.length < 1 || items.length > 50 || items.some((item) =>
     !item || typeof item.visitId !== 'string' || !item.visitId.trim() || item.visitId.includes('/') ||
     typeof item.expectedDateTime !== 'string' || typeof item.expectedStatus !== 'string' || !Array.isArray(item.expectedTechnicians))) {
-    throw new HttpsError('invalid-argument', 'Selecciona entre 2 y 50 visitas válidas para cancelar.')
+    throw new HttpsError('invalid-argument', 'Selecciona entre 1 y 50 visitas válidas para cancelar.')
   }
   if (new Set(items.map((item) => item.visitId)).size !== items.length) throw new HttpsError('invalid-argument', 'La selección contiene visitas repetidas.')
   if (!reason || reason.length > 500) throw new HttpsError('invalid-argument', 'Indica un motivo de cancelación de hasta 500 caracteres.')

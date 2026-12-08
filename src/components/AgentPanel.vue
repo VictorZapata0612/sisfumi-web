@@ -202,6 +202,9 @@ const filteredAssistantTemplates = computed(() => planningStore.visitTemplates.f
 type BatchRescheduleItem = { visitId: string; client: string; expectedDateTime: string; expectedStatus: string; expectedTechnicians: string[]; newDateTime: string }
 type BatchCompleteItem = { visitId: string; client: string; expectedDateTime: string; expectedTechnicians: string[]; note: string }
 type BatchCancelItem = { visitId: string; client: string; expectedDateTime: string; expectedStatus: string; expectedTechnicians: string[] }
+type AssistantBatchVisit = BatchCancelItem & { dateLabel: string; technicians: string[]; selected: boolean }
+type AssistantBatchAction = { action: 'cancel' | 'complete'; periodLabel: string; items: AssistantBatchVisit[] }
+type AssistantBatchPreviewItem = { visitId: string; client: string; date?: string; technicianAssigned?: boolean; note?: string }
 const batchRescheduleItems = ref<Record<string, BatchRescheduleItem>>({})
 const batchReschedulePreview = ref<Array<{ visitId: string; client: string; before: string; after: string }> | null>(null)
 const batchCompleteItems = ref<Record<string, BatchCompleteItem>>({})
@@ -209,6 +212,14 @@ const batchCompletePreview = ref<Array<{ visitId: string; client: string; techni
 const batchCancelItems = ref<Record<string, BatchCancelItem>>({})
 const batchCancelPreview = ref<Array<{ visitId: string; client: string; date: string; technicians: string[]; reason: string }> | null>(null)
 const batchCancelReason = ref('')
+const assistantBatchDraft = ref<AssistantBatchAction | null>(null)
+const showAssistantBatchDialog = ref(false)
+const assistantBatchReason = ref('')
+const assistantBatchNote = ref('')
+const assistantBatchPreview = ref<AssistantBatchPreviewItem[] | null>(null)
+const assistantBatchError = ref('')
+const isAssistantBatchPreparing = ref(false)
+const isAssistantBatchConfirming = ref(false)
 const batchActionError = ref('')
 const isPreparingBatchAction = ref(false)
 const isConfirmingBatchAction = ref(false)
@@ -2041,6 +2052,189 @@ const sourceLabelForOperationalContext = (context: Record<string, unknown>) => {
   return `Gemini · ${sources.size ? [...sources].join(' + ') : 'orientación general SISFUMI'}`
 }
 
+const getQuotedRequestValue = (content: string, field: 'motivo' | 'resultado|nota') => {
+  const expression = field === 'motivo'
+    ? /\bmotivo(?:\s+de(?:\s+cancelaci[oó]n)?)?\s*(?:es|:)?\s*["“']([^"”']+)["”']/i
+    : /\b(?:resultado|nota)\s*(?:com[uú]n)?\s*(?:es|:)?\s*["“']([^"”']+)["”']/i
+  return content.match(expression)?.[1]?.trim() || ''
+}
+
+const toggleAssistantBatchVisit = (visitId: string) => {
+  if (!assistantBatchDraft.value) return
+  assistantBatchDraft.value.items = assistantBatchDraft.value.items.map((item) =>
+    item.visitId === visitId ? { ...item, selected: !item.selected } : item,
+  )
+  assistantBatchPreview.value = null
+  assistantBatchError.value = ''
+}
+
+const closeAssistantBatchDialog = () => {
+  if (isAssistantBatchPreparing.value || isAssistantBatchConfirming.value) return
+  showAssistantBatchDialog.value = false
+  assistantBatchDraft.value = null
+  assistantBatchPreview.value = null
+  assistantBatchError.value = ''
+}
+
+const handleConversationalBatchCommand = async (content: string) => {
+  const capabilityQuestion = /\b(necesito que pueda|quiero que pueda|en otras ocasiones|el chat puede|el asistente puede|se puede)\b/i.test(content)
+  if (capabilityQuestion) return false
+  const cancelRequested = /\b(cancel(?:a|ar|en|enme)|anul(?:a|ar|en))\b.{0,100}\bvisitas?\b/i.test(content) ||
+    /\bvisitas?\b.{0,100}\b(cancelar|cancelalas|anular)\b/i.test(content)
+  const completeRequested = /\b(marc(?:a|ar|ada)|cerr(?:a|ar)|complet(?:a|ar))\b.{0,120}\b(realizad[ao]s?|completad[ao]s?|cerrad[ao]s?|visitas?)\b/i.test(content) ||
+    /\bvisitas?\b.{0,100}\b(realizadas?|completadas?|cerradas?)\b/i.test(content)
+  if (!cancelRequested && !completeRequested) return false
+
+  const action: AssistantBatchAction['action'] = cancelRequested ? 'cancel' : 'complete'
+  if (!canEditPlanning.value) {
+    await appendAssistantMessage({ role: 'assistant', content: 'Tu perfil no tiene permiso para aplicar cambios en Planeación. Puedo consultar las visitas, pero no cancelarlas ni cerrarlas.', sourceLabel: 'Planeación · permisos', resultKind: 'insufficient' })
+    return true
+  }
+
+  const range = getPlanningDateRange(content)
+  if (!range) {
+    await appendAssistantMessage({ role: 'assistant', content: '¿De qué periodo quieres procesar las visitas? Indica un mes y año, una fecha o un periodo como “esta semana”.', sourceLabel: 'Planeación · falta periodo', resultKind: 'insufficient' })
+    return true
+  }
+
+  isLoading.value = true
+  loadingStatus.value = 'Buscando las visitas del periodo solicitado…'
+  try {
+    const planning = await getPlanningContext(content, range)
+    const allVisits = (planning?.visitas || []) as AgentVisit[]
+    const isAssigned = (visit: AgentVisit) => Array.isArray(visit.fumigadores_asignados) && visit.fumigadores_asignados.some((name) => typeof name === 'string' && name.trim())
+    const onlyUnassigned = action === 'cancel' && /sin asignar|sin t[eé]cnico/i.test(content)
+    const onlyAssigned = action === 'complete' && /asignad[oa]s?|con t[eé]cnico/i.test(content)
+    const selectedVisits = allVisits.filter((visit) =>
+      visit.id && visit.estado_visita === 'Programada' &&
+      (!onlyUnassigned || !isAssigned(visit)) &&
+      (!onlyAssigned || isAssigned(visit)),
+    )
+
+    if (!selectedVisits.length) {
+      await appendAssistantMessage({ role: 'assistant', content: `No encontré visitas programadas${onlyUnassigned ? ' sin técnico asignado' : onlyAssigned ? ' con técnico asignado' : ''} en el periodo solicitado. No se modificó ningún registro.`, sourceLabel: 'Planeación · sin coincidencias', resultKind: 'insufficient' })
+      return true
+    }
+    if (selectedVisits.length > 50) {
+      await appendAssistantMessage({ role: 'assistant', content: `Encontré ${selectedVisits.length} visitas, más del máximo de 50 que puedo revisar en una sola operación. Acota el periodo o elige un subconjunto. No se modificó ningún registro.`, sourceLabel: 'Planeación · límite de operación', resultKind: 'insufficient' })
+      return true
+    }
+
+    const start = new Date(range.startDateISO)
+    const lastDay = new Date(range.endDateISO)
+    lastDay.setUTCDate(lastDay.getUTCDate() - 1)
+    const dateLabel = new Intl.DateTimeFormat('es-CO', { dateStyle: 'medium', timeZone: 'America/Bogota' })
+    const periodLabel = `${dateLabel.format(start)} – ${dateLabel.format(lastDay)}`
+    assistantBatchDraft.value = {
+      action,
+      periodLabel,
+      items: selectedVisits.map((visit) => {
+        const visitDate = dateFromAssistantValue(visit.fecha_visita)
+        const technicians = Array.isArray(visit.fumigadores_asignados) ? visit.fumigadores_asignados.filter((name): name is string => typeof name === 'string') : []
+        return {
+          visitId: visit.id!,
+          client: visit.nombre_cliente || visit.clientName || 'Cliente sin dato',
+          expectedDateTime: visitDate?.toISOString() || '',
+          expectedStatus: visit.estado_visita || 'Programada',
+          expectedTechnicians: technicians,
+          dateLabel: visitDate ? formatAssistantDateTime(visitDate.toISOString()) : 'Fecha sin dato',
+          technicians,
+          selected: true,
+        }
+      }),
+    }
+    assistantBatchReason.value = action === 'cancel' ? getQuotedRequestValue(content, 'motivo') : ''
+    assistantBatchNote.value = action === 'complete' ? getQuotedRequestValue(content, 'resultado|nota') : ''
+    assistantBatchPreview.value = null
+    assistantBatchError.value = ''
+    showAssistantBatchDialog.value = true
+    await appendAssistantMessage({
+      role: 'assistant',
+      content: `Encontré ${selectedVisits.length} visita(s) programada(s) entre ${periodLabel}. Revisa la selección${action === 'cancel' ? ' y el motivo de cancelación' : ' y el resultado del cierre'}; nada se guardará hasta que confirmes.`,
+      sourceLabel: action === 'cancel' ? 'Planeación · borrador de cancelación' : 'Planeación · borrador de cierre',
+      resultKind: 'recommendation',
+    })
+  } catch (requestError) {
+    await appendAssistantMessage({ role: 'assistant', content: requestError instanceof Error ? requestError.message : 'No se pudieron consultar las visitas del periodo.', sourceLabel: 'Planeación · consulta fallida', resultKind: 'insufficient' })
+  } finally {
+    isLoading.value = false
+    await scrollToBottom()
+  }
+  return true
+}
+
+const prepareAssistantBatchPreview = async () => {
+  const draft = assistantBatchDraft.value
+  if (!draft || isAssistantBatchPreparing.value) return
+  const selected = draft.items.filter((item) => item.selected)
+  if (!selected.length) {
+    assistantBatchError.value = 'Selecciona al menos una visita.'
+    return
+  }
+  if (draft.action === 'cancel' && !assistantBatchReason.value.trim()) {
+    assistantBatchError.value = 'Escribe el motivo que se guardará con cada cancelación.'
+    return
+  }
+  if (draft.action === 'complete' && !assistantBatchNote.value.trim()) {
+    assistantBatchError.value = 'Escribe el resultado que se registrará en cada cierre.'
+    return
+  }
+  isAssistantBatchPreparing.value = true
+  assistantBatchError.value = ''
+  try {
+    const items = selected.map((item) => ({
+      visitId: item.visitId,
+      expectedDateTime: item.expectedDateTime,
+      expectedStatus: item.expectedStatus,
+      expectedTechnicians: item.expectedTechnicians,
+      ...(draft.action === 'complete' ? { note: assistantBatchNote.value.trim() } : {}),
+    }))
+    const callable = httpsCallable(functions, draft.action === 'cancel' ? 'confirmAssistantBatchCancel' : 'confirmAssistantBatchComplete')
+    const payload = draft.action === 'cancel'
+      ? { preview: true, reason: assistantBatchReason.value.trim(), items }
+      : { preview: true, items }
+    const result = await callable(payload) as { data?: { changes?: AssistantBatchPreviewItem[] } }
+    assistantBatchPreview.value = (result.data?.changes || []).map((change) => ({
+      ...change,
+      date: change.date || selected.find((item) => item.visitId === change.visitId)?.expectedDateTime,
+    }))
+    if (!assistantBatchPreview.value.length) throw new Error('El servidor no devolvió una vista previa; no se realizó ningún cambio.')
+  } catch (requestError) {
+    assistantBatchPreview.value = null
+    assistantBatchError.value = requestError instanceof Error ? requestError.message : 'No se pudo validar la operación.'
+  } finally { isAssistantBatchPreparing.value = false }
+}
+
+const confirmAssistantBatchOperation = async () => {
+  const draft = assistantBatchDraft.value
+  const preview = assistantBatchPreview.value
+  if (!draft || !preview?.length || isAssistantBatchConfirming.value) return
+  isAssistantBatchConfirming.value = true
+  assistantBatchError.value = ''
+  try {
+    const selected = draft.items.filter((item) => item.selected)
+    const items = selected.map((item) => ({
+      visitId: item.visitId,
+      expectedDateTime: item.expectedDateTime,
+      expectedStatus: item.expectedStatus,
+      expectedTechnicians: item.expectedTechnicians,
+      ...(draft.action === 'complete' ? { note: assistantBatchNote.value.trim() } : {}),
+    }))
+    const callable = httpsCallable(functions, draft.action === 'cancel' ? 'confirmAssistantBatchCancel' : 'confirmAssistantBatchComplete')
+    const payload = draft.action === 'cancel'
+      ? { reason: assistantBatchReason.value.trim(), items }
+      : { items }
+    const result = await callable(payload) as { data?: { message?: string } }
+    showAssistantBatchDialog.value = false
+    assistantBatchDraft.value = null
+    assistantBatchPreview.value = null
+    await appendAssistantMessage({ role: 'assistant', content: result.data?.message || (draft.action === 'cancel' ? 'Cancelación confirmada.' : 'Cierre confirmado.'), sourceLabel: draft.action === 'cancel' ? 'Planeación · cancelación confirmada' : 'Planeación · cierre confirmado', resultKind: 'fact' })
+  } catch (requestError) {
+    assistantBatchPreview.value = null
+    assistantBatchError.value = requestError instanceof Error ? requestError.message : 'No se pudo confirmar el cambio. Actualiza las visitas y prepara una nueva vista previa.'
+  } finally { isAssistantBatchConfirming.value = false }
+}
+
 const sendMessage = async () => {
   const content = input.value.trim()
   if (!content || isLoading.value) return
@@ -2053,6 +2247,7 @@ const sendMessage = async () => {
   messages.value.push({ role: 'user', content })
   await saveConversationHistory()
   await scrollToBottom()
+  if (await handleConversationalBatchCommand(content)) return
   if (/\b(crear|registrar|agregar)\b.{0,35}\b(cliente|sede|sucursal)\b/i.test(content) && authStore.canAccess('clientes', 'create')) {
     await appendAssistantMessage({ role: 'assistant', content: 'Completa los datos del cliente y sus sedes. El formulario valida campos obligatorios y el NIT duplicado antes de guardar.', sourceLabel: 'Clientes · nuevo registro', resultKind: 'guidance' })
     await openAssistantClientEditor()
@@ -2905,6 +3100,38 @@ const sendMessage = async () => {
       @close="showAssistantClientEditor = false"
       @save="async () => { showAssistantClientEditor = false; await appendAssistantMessage({ role: 'assistant', content: assistantClientId ? 'Cliente actualizado. Verifica en su ficha las sedes y datos de contacto guardados.' : 'Cliente creado. El formulario validó los campos requeridos y el NIT antes del registro.', sourceLabel: 'Clientes · guardado', resultKind: 'fact' }) }"
     />
+    <div v-if="showAssistantBatchDialog && assistantBatchDraft" class="fixed inset-0 z-[110] grid place-items-center bg-black/75 p-4" role="dialog" aria-modal="true" :aria-label="assistantBatchDraft.action === 'cancel' ? 'Cancelar visitas' : 'Cerrar visitas'">
+      <section class="max-h-[90dvh] w-full max-w-2xl overflow-y-auto rounded-xl border border-white/15 bg-slate-900 p-4 text-white shadow-2xl sm:p-5">
+        <header class="flex items-start justify-between gap-3">
+          <div><p class="text-xs uppercase tracking-wide text-gray-400">Acción solicitada en el chat</p><h2 class="mt-1 text-lg font-semibold">{{ assistantBatchDraft.action === 'cancel' ? 'Cancelar visitas' : 'Marcar visitas como realizadas' }}</h2><p class="mt-1 text-xs text-gray-300">Periodo consultado: {{ assistantBatchDraft.periodLabel }} · {{ assistantBatchDraft.items.filter((item) => item.selected).length }} seleccionada(s)</p></div>
+          <button type="button" class="rounded px-2 py-1 text-gray-300 hover:bg-white/10" :disabled="isAssistantBatchPreparing || isAssistantBatchConfirming" @click="closeAssistantBatchDialog">Cerrar</button>
+        </header>
+        <div class="mt-4 max-h-52 space-y-2 overflow-y-auto rounded-lg border border-white/10 bg-black/20 p-2">
+          <label v-for="item in assistantBatchDraft.items" :key="item.visitId" class="flex cursor-pointer items-start gap-2 rounded-md border px-3 py-2 transition" :class="item.selected ? assistantBatchDraft.action === 'cancel' ? 'border-red-400/50 bg-red-500/10' : 'border-emerald-400/50 bg-emerald-500/10' : 'border-white/10 opacity-60'">
+            <input v-model="item.selected" type="checkbox" class="mt-0.5 size-4 accent-red-500" @change="assistantBatchPreview = null">
+            <span class="min-w-0 flex-1"><strong class="block text-xs">{{ item.client }}</strong><span class="mt-0.5 block text-[11px] text-gray-300">{{ item.dateLabel }} · {{ item.technicians.length ? item.technicians.join(', ') : 'Sin técnico asignado' }}</span></span>
+          </label>
+        </div>
+        <div class="mt-3">
+          <template v-if="assistantBatchDraft.action === 'cancel'">
+            <label for="assistant-batch-reason" class="text-xs font-semibold text-red-100">Motivo de cancelación</label>
+            <textarea id="assistant-batch-reason" v-model="assistantBatchReason" rows="2" maxlength="500" class="mt-1 w-full rounded border border-red-300/20 bg-black/25 px-3 py-2 text-sm text-white placeholder:text-gray-500" placeholder="Escribe el motivo que quedará guardado en cada visita…" @input="assistantBatchPreview = null"></textarea>
+          </template>
+          <template v-else>
+            <label for="assistant-batch-note" class="text-xs font-semibold text-emerald-100">Resultado u observación de cierre</label>
+            <textarea id="assistant-batch-note" v-model="assistantBatchNote" rows="2" maxlength="2000" class="mt-1 w-full rounded border border-emerald-300/20 bg-black/25 px-3 py-2 text-sm text-white placeholder:text-gray-500" placeholder="Escribe el resultado que se registrará en cada visita…" @input="assistantBatchPreview = null"></textarea>
+          </template>
+          <p class="mt-1 text-[10px] text-gray-400">Todavía no se ha guardado ningún cambio. El servidor volverá a comprobar permisos y estado al confirmar.</p>
+        </div>
+        <button type="button" class="mt-3 rounded bg-blue-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50" :disabled="isAssistantBatchPreparing || isAssistantBatchConfirming || !assistantBatchDraft.items.some((item) => item.selected) || (assistantBatchDraft.action === 'cancel' ? !assistantBatchReason.trim() : !assistantBatchNote.trim())" @click="prepareAssistantBatchPreview">{{ isAssistantBatchPreparing ? 'Validando visitas…' : 'Revisar antes de guardar' }}</button>
+        <div v-if="assistantBatchPreview" class="mt-3 rounded-lg border px-3 py-3 text-xs" :class="assistantBatchDraft.action === 'cancel' ? 'border-red-400/30 bg-red-500/5 text-red-100' : 'border-emerald-400/30 bg-emerald-500/5 text-emerald-100'">
+          <p class="font-semibold">Vista previa · {{ assistantBatchPreview.length }} visita(s)</p>
+          <ul class="mt-2 max-h-32 space-y-1 overflow-y-auto"><li v-for="item in assistantBatchPreview" :key="item.visitId">{{ item.client }}<template v-if="item.date"> · {{ formatAssistantDateTime(item.date) }}</template><template v-if="item.technicianAssigned === false"> · Sin técnico asignado</template></li></ul>
+          <button type="button" class="mt-3 rounded px-3 py-2 font-semibold text-white disabled:opacity-50" :class="assistantBatchDraft.action === 'cancel' ? 'bg-red-700 hover:bg-red-600' : 'bg-emerald-700 hover:bg-emerald-600'" :disabled="isAssistantBatchConfirming" @click="confirmAssistantBatchOperation">{{ isAssistantBatchConfirming ? 'Guardando…' : assistantBatchDraft.action === 'cancel' ? `Confirmar cancelación de ${assistantBatchPreview.length} visita(s)` : `Confirmar cierre de ${assistantBatchPreview.length} visita(s)` }}</button>
+        </div>
+        <p v-if="assistantBatchError" class="mt-3 text-xs text-red-300" role="alert">{{ assistantBatchError }}</p>
+      </section>
+    </div>
     <div v-if="showAssistantTemplateManager" class="fixed inset-0 z-[100] grid place-items-center bg-black/70 p-4" role="dialog" aria-modal="true" aria-label="Plantillas de notas">
       <section class="w-full max-w-xl rounded-xl border border-white/15 bg-slate-900 p-4 text-white shadow-2xl">
         <header class="flex items-center justify-between"><h2 class="text-lg font-semibold">Plantillas de notas</h2><button type="button" class="rounded px-2 py-1 text-gray-300 hover:bg-white/10" @click="showAssistantTemplateManager = false">Cerrar</button></header>
