@@ -4,6 +4,12 @@ import { useStorage } from '@vueuse/core'
 import { httpsCallable } from 'firebase/functions'
 import { useAuthStore } from '@/stores/auth'
 import { useDashboardStore } from '@/stores/dashboard'
+import { usePlanningStore, type Visit } from '@/stores/planning'
+import { useSettingsStore } from '@/stores/settings'
+import VisitFormModal from '@/components/VisitFormModal.vue'
+import { useServicesStore } from '@/stores/services'
+import ServiceFormModal from '@/components/ServiceFormModal.vue'
+import { getRecurrencePreviewDates } from '@/agent/recurrencePreview'
 import { functions } from '@/firebase/config'
 import {
   getAgentEntityContext,
@@ -44,14 +50,28 @@ type ChatMessage = {
   conversationMemory?: { decisions?: string[] }
   actions?: Array<{ label: string; href?: string; question?: string }>
   structured?: {
-    type: 'visits' | 'services' | 'client' | 'dashboard' | 'comparison' | 'trend' | 'conflicts' | 'unassigned' | 'workload' | 'proposal'
+    type: 'visits' | 'services' | 'client' | 'dashboard' | 'comparison' | 'trend' | 'conflicts' | 'unassigned' | 'workload' | 'proposal' | 'availability'
     subject?: string
     entityId?: string
     sections?: Array<{ title: string; key?: string; items: Array<Record<string, unknown>> }>
-    branches?: Record<string, Array<Record<string, unknown>>>
+    branches?: Record<string, Array<{
+      id?: string
+      tipo?: string
+      frecuencia?: string
+      estado?: string
+      recurrence?: {
+        unit?: string
+        interval?: number
+        startDate?: string
+        visitsPerPeriod?: number
+        preferredDays?: number[]
+        allowWeekends?: boolean
+      }
+    }>>
     kpis?: Array<{ label: string; value: string | number }>
     conflicts?: Array<Record<string, unknown>>
     metrics?: Array<{ label: string; value: string | number }>
+    slots?: Array<{ date: string; time: string; technician: string; rationale: string }>
     periodCurrent?: string
     periodPrevious?: string
     comparisonRows?: Array<{ label: string; current: string | number; previous: string | number; change: string }>
@@ -128,6 +148,9 @@ type AssistantReschedulePreview = {
 
 const authStore = useAuthStore()
 const dashboardStore = useDashboardStore()
+const planningStore = usePlanningStore()
+const settingsStore = useSettingsStore()
+const servicesStore = useServicesStore()
 const theme = useStorage('sisfumi-theme', 'light')
 const input = ref('')
 const isLoading = ref(false)
@@ -137,7 +160,7 @@ const messagesContainer = ref<HTMLElement | null>(null)
 const welcomeMessage: ChatMessage = {
   role: 'assistant',
   content:
-    'Hola. Soy el asistente de SISFUMI. Puedo ayudarte a consultar tu operación y preparar asignaciones o reprogramaciones para que revises y confirmes cada cambio.',
+    'Hola. Soy el asistente de SISFUMI. Puedo consultar visitas y clientes, sugerir horarios, crear visitas, distribuir asignaciones y preparar cierres, cancelaciones o reprogramaciones para que revises y confirmes cada cambio.',
 }
 const messages = ref<ChatMessage[]>([welcomeMessage])
 const conversations = ref<Conversation[]>([])
@@ -157,6 +180,22 @@ const isPreviewingReschedule = ref(false)
 const isConfirmingReschedule = ref(false)
 const rescheduleRequestId = ref(0)
 const isApplyingVisitAction = ref(false)
+const showAssistantCreateVisit = ref(false)
+const isSavingAssistantVisit = ref(false)
+const assistantCreateDate = ref<Date | null>(new Date())
+const assistantCreateSlot = ref<{ date: string; time: string; technician: string | null } | null>(null)
+const showAssistantRecurrenceEditor = ref(false)
+const assistantRecurrenceService = ref<import('@/stores/services').Service | null>(null)
+const assistantRecurrenceServiceIndex = ref(-1)
+type BatchRescheduleItem = { visitId: string; client: string; expectedDateTime: string; expectedStatus: string; expectedTechnicians: string[]; newDateTime: string }
+type BatchCompleteItem = { visitId: string; client: string; expectedDateTime: string; expectedTechnicians: string[]; note: string }
+const batchRescheduleItems = ref<Record<string, BatchRescheduleItem>>({})
+const batchReschedulePreview = ref<Array<{ visitId: string; client: string; before: string; after: string }> | null>(null)
+const batchCompleteItems = ref<Record<string, BatchCompleteItem>>({})
+const batchCompletePreview = ref<Array<{ visitId: string; client: string; technicianAssigned: boolean; note: string }> | null>(null)
+const batchActionError = ref('')
+const isPreparingBatchAction = ref(false)
+const isConfirmingBatchAction = ref(false)
 const projectedAssignmentLoads = computed(() => {
   const additions = new Map<string, number>()
   Object.values(selectedAssignments.value).forEach((technician) => additions.set(technician, (additions.get(technician) || 0) + 1))
@@ -170,6 +209,133 @@ const projectedAssignmentLoads = computed(() => {
     return { technician, added, current, projected: current + added }
   })
 })
+
+const toAssistantISOString = (value: string) => {
+  const date = new Date(`${value}:00-05:00`)
+  return Number.isNaN(date.getTime()) ? '' : date.toISOString()
+}
+
+const toggleBatchReschedule = (visit: Record<string, unknown>) => {
+  const id = typeof visit.id === 'string' ? visit.id : ''
+  const currentDate = dateFromAssistantValue(visit.fecha_visita)
+  if (!id || !currentDate) return
+  if (batchRescheduleItems.value[id]) {
+    const next = { ...batchRescheduleItems.value }
+    delete next[id]
+    batchRescheduleItems.value = next
+  } else {
+    batchRescheduleItems.value = { ...batchRescheduleItems.value, [id]: {
+      visitId: id,
+      client: String(visit.cliente || visit.nombre_cliente || 'Cliente sin dato'),
+      expectedDateTime: currentDate.toISOString(),
+      expectedStatus: String(visit.estado || visit.estado_visita || ''),
+      expectedTechnicians: Array.isArray(visit.fumigadores_asignados) ? visit.fumigadores_asignados.filter((name): name is string => typeof name === 'string') : [],
+      newDateTime: '',
+    } }
+  }
+  batchReschedulePreview.value = null
+  batchActionError.value = ''
+}
+
+const toggleBatchComplete = (visit: Record<string, unknown>) => {
+  const id = typeof visit.id === 'string' ? visit.id : ''
+  const currentDate = dateFromAssistantValue(visit.fecha_visita)
+  if (!id || !currentDate) return
+  if (batchCompleteItems.value[id]) {
+    const next = { ...batchCompleteItems.value }
+    delete next[id]
+    batchCompleteItems.value = next
+  } else {
+    batchCompleteItems.value = { ...batchCompleteItems.value, [id]: {
+      visitId: id,
+      client: String(visit.cliente || visit.nombre_cliente || 'Cliente sin dato'),
+      expectedDateTime: currentDate.toISOString(),
+      expectedTechnicians: Array.isArray(visit.fumigadores_asignados) ? visit.fumigadores_asignados.filter((name): name is string => typeof name === 'string') : [],
+      note: '',
+    } }
+  }
+  batchCompletePreview.value = null
+  batchActionError.value = ''
+}
+
+const prepareBatchReschedule = async () => {
+  const selected = Object.values(batchRescheduleItems.value)
+  if (selected.length < 2 || selected.some((item) => !item.newDateTime)) {
+    batchActionError.value = 'Selecciona al menos dos visitas e indica la nueva fecha y hora para cada una.'
+    return
+  }
+  isPreparingBatchAction.value = true
+  batchActionError.value = ''
+  try {
+    const items = selected.map((item) => ({ visitId: item.visitId, expectedDateTime: item.expectedDateTime, expectedStatus: item.expectedStatus, expectedTechnicians: item.expectedTechnicians, newDateTime: toAssistantISOString(item.newDateTime) }))
+    if (items.some((item) => !item.newDateTime)) throw new Error('Revisa las fechas y horas ingresadas. Se interpretan en horario de Bogotá.')
+    const call = httpsCallable(functions, 'confirmAssistantBatchReschedule')
+    const result = await call({ preview: true, items }) as { data?: { changes?: Array<{ visitId: string; client: string; before: string; after: string }> } }
+    batchReschedulePreview.value = result.data?.changes || []
+  } catch (requestError) {
+    batchActionError.value = requestError instanceof Error ? requestError.message : 'No se pudo validar la reprogramación en bloque.'
+  } finally {
+    isPreparingBatchAction.value = false
+  }
+}
+
+const confirmBatchReschedule = async () => {
+  const preview = batchReschedulePreview.value
+  if (!preview?.length || isConfirmingBatchAction.value) return
+  const lines = preview.map((item) => `${item.client}: ${formatAssistantDateTime(item.before)} → ${formatAssistantDateTime(item.after)}`).join('\n')
+  if (!window.confirm(`Se reprogramarán estas visitas:\n${lines}\n\n¿Confirmas todos los cambios?`)) return
+  isConfirmingBatchAction.value = true
+  try {
+    const items = Object.values(batchRescheduleItems.value).map((item) => ({ visitId: item.visitId, expectedDateTime: item.expectedDateTime, expectedStatus: item.expectedStatus, expectedTechnicians: item.expectedTechnicians, newDateTime: toAssistantISOString(item.newDateTime) }))
+    const call = httpsCallable(functions, 'confirmAssistantBatchReschedule')
+    const result = await call({ items }) as { data?: { message?: string } }
+    await appendAssistantMessage({ role: 'assistant', content: result.data?.message || 'Reprogramación en bloque confirmada.', sourceLabel: 'Planeación · reprogramación en bloque', resultKind: 'fact' })
+    batchRescheduleItems.value = {}
+    batchReschedulePreview.value = null
+  } catch (requestError) {
+    batchActionError.value = requestError instanceof Error ? requestError.message : 'No se pudo confirmar la reprogramación.'
+  } finally {
+    isConfirmingBatchAction.value = false
+  }
+}
+
+const prepareBatchComplete = async () => {
+  const selected = Object.values(batchCompleteItems.value)
+  if (selected.length < 2 || selected.some((item) => !item.note.trim())) {
+    batchActionError.value = 'Selecciona al menos dos visitas y escribe el resultado de cada una.'
+    return
+  }
+  isPreparingBatchAction.value = true
+  batchActionError.value = ''
+  try {
+    const call = httpsCallable(functions, 'confirmAssistantBatchComplete')
+    const result = await call({ preview: true, items: selected }) as { data?: { changes?: Array<{ visitId: string; client: string; technicianAssigned: boolean; note: string }> } }
+    batchCompletePreview.value = result.data?.changes || []
+  } catch (requestError) {
+    batchActionError.value = requestError instanceof Error ? requestError.message : 'No se pudo validar el cierre en bloque.'
+  } finally {
+    isPreparingBatchAction.value = false
+  }
+}
+
+const confirmBatchComplete = async () => {
+  if (!batchCompletePreview.value?.length || isConfirmingBatchAction.value) return
+  const preview = batchCompletePreview.value
+  const unassigned = preview.filter((item) => !item.technicianAssigned).length
+  if (!window.confirm(`Se cerrarán ${preview.length} visitas con sus resultados. ${unassigned ? `${unassigned} siguen sin técnico asignado. ` : ''}¿Confirmas?`)) return
+  isConfirmingBatchAction.value = true
+  try {
+    const call = httpsCallable(functions, 'confirmAssistantBatchComplete')
+    const result = await call({ items: Object.values(batchCompleteItems.value) }) as { data?: { message?: string } }
+    await appendAssistantMessage({ role: 'assistant', content: result.data?.message || 'Cierre en bloque confirmado.', sourceLabel: 'Planeación · cierre en bloque', resultKind: 'fact' })
+    batchCompleteItems.value = {}
+    batchCompletePreview.value = null
+  } catch (requestError) {
+    batchActionError.value = requestError instanceof Error ? requestError.message : 'No se pudo confirmar el cierre en bloque.'
+  } finally {
+    isConfirmingBatchAction.value = false
+  }
+}
 
 const getConversationsRef = () => authStore.user?.uid
   ? collection(db, 'users', authStore.user.uid, 'agent_conversations')
@@ -269,6 +435,65 @@ const canEditPlanning = computed(() =>
   ['Administrador', 'Jefe', 'Coordinador Nacional', 'Coordinador Valle', 'Coordinador Norte de Santander']
     .includes(authStore.userRole || '') && authStore.canAccess('planeacion', 'edit'),
 )
+
+const openAssistantCreateVisit = async (slot?: { date: string; time: string; technician: string }) => {
+  if (!authStore.canAccess('planeacion', 'create')) {
+    await appendAssistantMessage({ role: 'assistant', content: 'Tu usuario no tiene permiso para crear visitas en Planeación.', sourceLabel: 'Planeación · permisos', resultKind: 'insufficient' })
+    return
+  }
+  try {
+    const now = new Date()
+    assistantCreateSlot.value = slot ? { ...slot, technician: slot.technician || null } : null
+    assistantCreateDate.value = slot ? new Date(`${slot.date}T12:00:00-05:00`) : now
+    await settingsStore.fetchWorkspacePreferences().catch(() => {})
+    await planningStore.fetchPlanningData(now.getFullYear(), now.getMonth(), authStore.userZone || 'Todos', 'internal')
+    showAssistantCreateVisit.value = true
+  } catch (requestError) {
+    await appendAssistantMessage({ role: 'assistant', content: requestError instanceof Error ? requestError.message : 'No se pudo cargar el formulario de visitas.', sourceLabel: 'Planeación', resultKind: 'insufficient' })
+  }
+}
+
+const saveAssistantVisit = async (visitData: Omit<Visit, 'id'> & { id?: string } | Array<Omit<Visit, 'id'> & { id?: string }>) => {
+  if (Array.isArray(visitData)) {
+    await appendAssistantMessage({ role: 'assistant', content: 'El formulario devolvió varias visitas. Crea una visita por vez desde el asistente.', sourceLabel: 'Planeación', resultKind: 'insufficient' })
+    return
+  }
+  if (isSavingAssistantVisit.value) return
+  isSavingAssistantVisit.value = true
+  try {
+    await planningStore.saveVisit(visitData)
+    showAssistantCreateVisit.value = false
+    assistantCreateSlot.value = null
+    await appendAssistantMessage({ role: 'assistant', content: `Visita creada para ${visitData.nombre_cliente} el ${formatAssistantDateTime(new Date(visitData.fecha_visita).toISOString())}. El guardado quedó en SisFumi; Google Calendar se actualiza según la configuración de sincronización.`, sourceLabel: 'Planeación · visita creada', resultKind: 'fact' })
+  } catch (requestError) {
+    await appendAssistantMessage({ role: 'assistant', content: requestError instanceof Error ? requestError.message : 'No se pudo crear la visita.', sourceLabel: 'Planeación · error', resultKind: 'insufficient' })
+  } finally {
+    isSavingAssistantVisit.value = false
+  }
+}
+
+const openAssistantRecurrenceEditor = async (clientId: string, serviceId?: string) => {
+  if (!authStore.canAccess('servicios', 'edit')) {
+    await appendAssistantMessage({ role: 'assistant', content: 'Tu usuario no tiene permiso para modificar servicios o recurrencias.', sourceLabel: 'Servicios · permisos', resultKind: 'insufficient' })
+    return
+  }
+  try {
+    await Promise.all([servicesStore.fetchClients(), settingsStore.fetchBusinessData()])
+    await servicesStore.fetchServiceSheet(clientId)
+    const index = servicesStore.serviceSheet?.services.findIndex((service) => serviceId ? service.id === serviceId : false) ?? -1
+    if (index < 0 || !servicesStore.serviceSheet?.services[index]) throw new Error('No encontré el servicio para editar. Abre la ficha en Servicios y selecciónalo nuevamente.')
+    assistantRecurrenceServiceIndex.value = index
+    assistantRecurrenceService.value = servicesStore.serviceSheet.services[index]!
+    showAssistantRecurrenceEditor.value = true
+  } catch (requestError) {
+    await appendAssistantMessage({ role: 'assistant', content: requestError instanceof Error ? requestError.message : 'No se pudo cargar la recurrencia del servicio.', sourceLabel: 'Servicios', resultKind: 'insufficient' })
+  }
+}
+
+const handleAssistantRecurrenceSaved = async () => {
+  showAssistantRecurrenceEditor.value = false
+  await appendAssistantMessage({ role: 'assistant', content: 'Configuración del servicio guardada. SisFumi usará su frecuencia, sedes y fecha inicial al conciliar las próximas visitas recurrentes. Revisa Planeación para confirmar las ocurrencias generadas.', sourceLabel: 'Servicios · recurrencia', resultKind: 'fact' })
+}
 
 const getRecentConversation = (): AssistantMessage[] =>
   messages.value
@@ -492,6 +717,7 @@ const formatConversationDate = (value: string) => new Intl.DateTimeFormat('es-CO
 }).format(new Date(value))
 
 const activeConversation = computed(() => conversations.value.find((item) => item.id === activeConversationId.value))
+const latestVisitsMessageIndex = computed(() => messages.value.reduce((latest, message, index) => message.structured?.type === 'visits' ? index : latest, -1))
 
 const askSuggestedQuestion = (question: string) => {
   input.value = question
@@ -654,6 +880,9 @@ const dateFromAssistantValue = (value: unknown): Date | null => {
   const date = new Date(value)
   return Number.isNaN(date.getTime()) ? null : date
 }
+
+const hasAssignedTechnicians = (value: unknown): boolean =>
+  Array.isArray(value) ? value.length > 0 : typeof value === 'string' && value.trim().length > 0
 
 const formatBogotaDateTimeInput = (date: Date) => {
   const parts = new Intl.DateTimeFormat('en-CA', {
@@ -1084,8 +1313,8 @@ const formatCandidateConflicts = (value: unknown) => {
 
 const formatServicesByBranch = (entityContext: unknown) => {
   const context = entityContext as {
-    cliente?: { nombre?: string }
-    serviciosPorSucursal?: Record<string, Array<{ tipo?: string; frecuencia?: string; estado?: string }>>
+    cliente?: { id?: string; nombre?: string }
+    serviciosPorSucursal?: Record<string, Array<{ id?: string; tipo?: string; frecuencia?: string; estado?: string; recurrence?: { unit?: string; interval?: number; startDate?: string; visitsPerPeriod?: number; preferredDays?: number[]; allowWeekends?: boolean } }>>
   }
   const groups = context.serviciosPorSucursal || {}
   const branches = Object.entries(groups)
@@ -1106,6 +1335,7 @@ const formatServicesByBranch = (entityContext: unknown) => {
     sourceLabel: 'Clientes y servicios',
     structured: {
       type: 'services' as const,
+      entityId: context.cliente?.id,
       subject: context.cliente?.nombre || 'este cliente',
       branches: Object.fromEntries(branches),
     },
@@ -1509,10 +1739,16 @@ const formatConflicts = (conflictContext: unknown): ChatMessage => {
   const cards = conflicts.map((conflict) => {
     const first = (conflict.primera || {}) as Record<string, unknown>
     const second = (conflict.segunda || {}) as Record<string, unknown>
+    const labelVisit = (visit: Record<string, unknown>) => {
+      const date = dateFromAssistantValue(visit.fecha_visita)
+      return `${visit.nombre_cliente || 'Cliente sin dato'} · ${date ? formatAssistantDateTime(date.toISOString()) : 'Fecha sin dato'}`
+    }
     return {
       técnicos: Array.isArray(conflict.técnicos) ? conflict.técnicos.join(', ') : 'Sin técnico',
-      primera: `${first.nombre_cliente || 'Cliente sin dato'} · ${first.fecha_visita || 'Fecha sin dato'}`,
-      segunda: `${second.nombre_cliente || 'Cliente sin dato'} · ${second.fecha_visita || 'Fecha sin dato'}`,
+      primera: labelVisit(first),
+      segunda: labelVisit(second),
+      first,
+      second,
     }
   })
   return {
@@ -1522,6 +1758,74 @@ const formatConflicts = (conflictContext: unknown): ChatMessage => {
     resultKind: 'calculation',
     structured: { type: 'conflicts', conflicts: cards },
   }
+}
+
+const formatAvailableSlots = (planningContext: unknown, date: string): ChatMessage => {
+  const context = planningContext as { visitas?: AgentVisit[]; técnicos?: Array<{ nombreCompleto?: string; zona?: string }> }
+  const visits = context.visitas || []
+  const technicians = context.técnicos || []
+  const operations = settingsStore.workspacePreferences.operations
+  const parseMinutes = (value: string, fallback: number) => {
+    const match = /^(\d{1,2}):(\d{2})$/.exec(value || '')
+    return match ? Number(match[1]) * 60 + Number(match[2]) : fallback
+  }
+  const opening = parseMinutes(operations.opensAt, 8 * 60)
+  const closing = parseMinutes(operations.closesAt, 17 * 60)
+  const duration = Number(operations.durationMinutes) > 0 ? Number(operations.durationMinutes) : 60
+  const dayVisits = visits.filter((visit) => {
+    const start = dateFromAssistantValue(visit.fecha_visita)
+    return start && new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(start) === date && !['Realizada', 'Cancelada'].includes(String(visit.estado_visita))
+  })
+  const slots: Array<{ date: string; time: string; technician: string; rationale: string }> = []
+  for (const technician of technicians) {
+    const name = technician.nombreCompleto
+    if (!name || (authStore.userZone && technician.zona && authStore.userRole?.startsWith('Coordinador') && technician.zona !== authStore.userZone)) continue
+    for (let minute = opening; minute + duration <= closing; minute += 30) {
+      const hour = String(Math.floor(minute / 60)).padStart(2, '0')
+      const mins = String(minute % 60).padStart(2, '0')
+      const start = new Date(`${date}T${hour}:${mins}:00-05:00`)
+      const end = new Date(start.getTime() + duration * 60000)
+      const free = dayVisits.every((visit) => {
+        if (!(visit.fumigadores_asignados || []).includes(name)) return true
+        const otherStart = dateFromAssistantValue(visit.fecha_visita)
+        if (!otherStart) return true
+        const otherEnd = new Date(otherStart.getTime() + (Number(visit.duracion_minutos) || 60) * 60000)
+        return start >= otherEnd || otherStart >= end
+      })
+      if (free) slots.push({ date, time: `${hour}:${mins}`, technician: name, rationale: `Dentro del horario ${operations.opensAt}–${operations.closesAt}; ${duration} min disponibles, sin cruce de agenda y en zona ${technician.zona || 'del técnico'}.` })
+      if (slots.length >= 12) break
+    }
+    if (slots.length >= 12) break
+  }
+  return {
+    role: 'assistant',
+    content: slots.length ? `Encontré ${slots.length} franjas posibles para el ${date}. La revisión considera duración configurada, horario de atención, zona del técnico y cruces registrados; no estima traslados.` : `No encontré franjas libres para el ${date} con los técnicos y el horario consultados.`,
+    resultKind: slots.length ? 'recommendation' : 'insufficient',
+    resultNote: 'La disponibilidad se calcula sobre la agenda consultada. El servidor vuelve a validar los cruces al guardar.',
+    structured: { type: 'availability', subject: date, slots },
+  }
+}
+
+const beginConflictReschedule = (conflict: Record<string, unknown>, side: 'first' | 'second') => {
+  const visit = conflict[side]
+  if (!visit || typeof visit !== 'object') return
+  const data = visit as Record<string, unknown>
+  beginReschedule({ ...data, cliente: data.nombre_cliente, estado: data.estado_visita })
+}
+
+const reassignConflictTechnician = async (conflict: Record<string, unknown>, side: 'first' | 'second') => {
+  const visit = conflict[side]
+  if (!visit || typeof visit !== 'object') return
+  const data = visit as Record<string, unknown>
+  await confirmAssistantVisitAction({ ...data, cliente: data.nombre_cliente, estado: data.estado_visita }, 'reassign')
+}
+
+const askForConflictSlots = (conflict: Record<string, unknown>) => {
+  const first = conflict.first as Record<string, unknown> | undefined
+  const date = dateFromAssistantValue(first?.fecha_visita)
+  if (!date) return
+  const day = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Bogota' }).format(date)
+  askSuggestedQuestion(`Busca horarios disponibles para el ${day} sin cruces de agenda.`)
 }
 
 const inferFallbackIntent = (question: string): AssistantIntentResult => {
@@ -1588,6 +1892,11 @@ const sendMessage = async () => {
   messages.value.push({ role: 'user', content })
   await saveConversationHistory()
   await scrollToBottom()
+  if (/\b(crear|programar|agendar|reservar)\b.{0,50}\b(visita|servicio)\b/i.test(content)) {
+    await appendAssistantMessage({ role: 'assistant', content: 'Abro el formulario de Planeación para completar cliente, sede, servicio, horario, técnico y nota. El formulario revisará los datos antes de guardar.', sourceLabel: 'Planeación · nueva visita', resultKind: 'guidance' })
+    await openAssistantCreateVisit()
+    return
+  }
   isLoading.value = true
   loadingStatus.value = 'Preparando la respuesta...'
   try {
@@ -1669,6 +1978,11 @@ const sendMessage = async () => {
         serviciosPorSucursal?: Record<string, Array<{ tipo?: string; frecuencia?: string; estado?: string }>>
       }
       | null
+
+    if (/\b(disponible|disponibilidad|huecos?|franjas?|horarios?|reservar)\b/i.test(effectiveQuestion) && operationalContext.agendaConsultada) {
+      await appendAssistantMessage(formatAvailableSlots(operationalContext.agendaConsultada, intent.dateStart || getBogotaDateISO()))
+      return
+    }
 
     if (operationalContext.propuestaAsignacion) {
       await appendAssistantMessage(formatAssignmentProposal(operationalContext.propuestaAsignacion))
@@ -1886,12 +2200,13 @@ const sendMessage = async () => {
         <div v-if="messages.length === 1 && messages[0]?.role === 'assistant'" class="assistant-welcome mx-auto flex max-w-2xl flex-col items-center px-3 py-8 text-center sm:py-14">
           <div class="grid size-12 place-items-center rounded-2xl bg-red-700 text-lg text-white shadow-sm"><i class="fas fa-sparkles"></i></div>
           <h1 class="mt-5 text-2xl font-bold tracking-tight text-[var(--shell-text)] sm:text-3xl">¿Qué necesitas resolver?</h1>
-          <p class="mt-2 max-w-lg text-sm leading-6 text-[var(--shell-muted)]">Consulta visitas, clientes y técnicos de tu zona. Las respuestas muestran los datos disponibles para tu perfil.</p>
+          <p class="mt-2 max-w-lg text-sm leading-6 text-[var(--shell-muted)]">Consulta la operación, encuentra horarios y prepara cambios en Planeación. El asistente muestra cada propuesta y pide confirmación antes de guardar.</p>
           <div class="mt-6 grid w-full gap-2 sm:grid-cols-2">
             <button type="button" class="assistant-suggestion" @click="askSuggestedQuestion('¿Qué visitas tengo hoy?')"><i class="fas fa-calendar-day text-[#b8000b]"></i><span>¿Qué visitas hay hoy?</span></button>
             <button type="button" class="assistant-suggestion" @click="askSuggestedQuestion('¿Qué visitas siguen sin técnico esta semana?')"><i class="fas fa-user-clock text-[#b8000b]"></i><span>Visitas sin técnico esta semana</span></button>
             <button type="button" class="assistant-suggestion" @click="askSuggestedQuestion('¿Cómo está la carga de los técnicos esta semana?')"><i class="fas fa-people-group text-[#b8000b]"></i><span>Carga de los técnicos</span></button>
             <button type="button" class="assistant-suggestion" @click="askSuggestedQuestion('¿Qué servicios tiene un cliente?')"><i class="fas fa-bug text-[#b8000b]"></i><span>Servicios de un cliente</span></button>
+            <button type="button" class="assistant-suggestion" @click="openAssistantCreateVisit()"><i class="fas fa-calendar-plus text-[#b8000b]"></i><span>Crear una visita</span></button>
           </div>
         </div>
       <div v-for="(message, index) in messages" :key="`${message.role}-${index}`"
@@ -1999,13 +2314,25 @@ const sendMessage = async () => {
                 Sucursal: {{ visit.sucursal || 'Sucursal sin dato' }}
               </p>
               <p v-if="visit.zona" class="text-xs text-gray-500">{{ visit.zona }}</p>
+              <div v-if="canEditPlanning && visit.id && visit.estado === 'Programada'" class="mt-2 flex flex-wrap gap-3 text-[11px] text-gray-300">
+                <label class="inline-flex items-center gap-1.5"><input type="checkbox" :checked="Boolean(batchRescheduleItems[String(visit.id)])" @change="toggleBatchReschedule(visit)">Seleccionar para reprogramación en bloque</label>
+                <label class="inline-flex items-center gap-1.5"><input type="checkbox" :checked="Boolean(batchCompleteItems[String(visit.id)])" @change="toggleBatchComplete(visit)">Seleccionar para cierre en bloque</label>
+              </div>
+              <div v-if="batchRescheduleItems[String(visit.id)]" class="mt-2 rounded border border-blue-400/20 bg-blue-400/5 p-2">
+                <label class="block text-[11px] text-blue-100">Nuevo horario · Bogotá</label>
+                <input v-model="batchRescheduleItems[String(visit.id)]!.newDateTime" type="datetime-local" class="mt-1 rounded border border-white/15 bg-black/30 px-2 py-1.5 text-xs text-white" @input="batchReschedulePreview = null">
+              </div>
+              <div v-if="batchCompleteItems[String(visit.id)]" class="mt-2 rounded border border-emerald-400/20 bg-emerald-400/5 p-2">
+                <label class="block text-[11px] text-emerald-100">Resultado u observación de cierre</label>
+                <textarea v-model="batchCompleteItems[String(visit.id)]!.note" rows="2" class="mt-1 w-full rounded border border-white/15 bg-black/30 px-2 py-1.5 text-xs text-white" @input="batchCompletePreview = null"></textarea>
+              </div>
               <div v-if="canEditPlanning && visit.id && visit.estado === 'Programada'" class="mt-3 flex flex-wrap gap-2">
                 <button type="button" class="rounded border border-emerald-500/40 px-2.5 py-1.5 text-xs text-emerald-200 hover:bg-emerald-500/10 disabled:opacity-50"
                   :disabled="isApplyingVisitAction" @click="confirmAssistantVisitAction(visit, 'complete')">Cerrar con resultado</button>
-                <button v-if="visit.fumigadores_asignados?.length" type="button" class="rounded border border-amber-500/40 px-2.5 py-1.5 text-xs text-amber-200 hover:bg-amber-500/10 disabled:opacity-50"
+                <button v-if="hasAssignedTechnicians(visit.fumigadores_asignados)" type="button" class="rounded border border-amber-500/40 px-2.5 py-1.5 text-xs text-amber-200 hover:bg-amber-500/10 disabled:opacity-50"
                   :disabled="isApplyingVisitAction" @click="confirmAssistantVisitAction(visit, 'unassign')">Retirar técnico</button>
                 <button type="button" class="rounded border border-amber-500/40 px-2.5 py-1.5 text-xs text-amber-200 hover:bg-amber-500/10 disabled:opacity-50"
-                  :disabled="isApplyingVisitAction" @click="confirmAssistantVisitAction(visit, 'reassign')">{{ visit.fumigadores_asignados?.length ? 'Reemplazar técnico' : 'Asignar técnico' }}</button>
+                  :disabled="isApplyingVisitAction" @click="confirmAssistantVisitAction(visit, 'reassign')">{{ hasAssignedTechnicians(visit.fumigadores_asignados) ? 'Reemplazar técnico' : 'Asignar técnico' }}</button>
                 <button type="button" class="rounded border border-red-500/40 px-2.5 py-1.5 text-xs text-red-200 hover:bg-red-500/10 disabled:opacity-50"
                   :disabled="isApplyingVisitAction" @click="confirmAssistantVisitAction(visit, 'cancel')">Cancelar con motivo</button>
               </div>
@@ -2052,11 +2379,28 @@ const sendMessage = async () => {
               </div>
             </article>
           </section>
+          <div v-if="canEditPlanning && index === latestVisitsMessageIndex && (Object.keys(batchRescheduleItems).length || Object.keys(batchCompleteItems).length)" class="mt-3 rounded-md border border-white/10 bg-black/20 p-3">
+            <p class="text-xs font-semibold text-white">Operaciones en bloque</p>
+            <div class="mt-2 flex flex-wrap gap-2">
+              <button v-if="Object.keys(batchRescheduleItems).length" type="button" class="rounded bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50" :disabled="isPreparingBatchAction || isConfirmingBatchAction" @click="prepareBatchReschedule">{{ isPreparingBatchAction ? 'Validando horarios…' : `Revisar reprogramación (${Object.keys(batchRescheduleItems).length})` }}</button>
+              <button v-if="Object.keys(batchCompleteItems).length" type="button" class="rounded bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50" :disabled="isPreparingBatchAction || isConfirmingBatchAction" @click="prepareBatchComplete">{{ isPreparingBatchAction ? 'Revisando visitas…' : `Revisar cierre (${Object.keys(batchCompleteItems).length})` }}</button>
+            </div>
+            <div v-if="batchReschedulePreview" class="mt-3 rounded border border-blue-400/20 p-2 text-xs text-blue-100">
+              <p v-for="item in batchReschedulePreview" :key="item.visitId">{{ item.client }} · {{ formatAssistantDateTime(item.before) }} → {{ formatAssistantDateTime(item.after) }}</p>
+              <button type="button" class="mt-2 rounded bg-emerald-600 px-3 py-1.5 font-semibold text-white disabled:opacity-50" :disabled="isConfirmingBatchAction" @click="confirmBatchReschedule">Confirmar todas las reprogramaciones</button>
+            </div>
+            <div v-if="batchCompletePreview" class="mt-3 rounded border border-emerald-400/20 p-2 text-xs text-emerald-100">
+              <p v-for="item in batchCompletePreview" :key="item.visitId">{{ item.client }} · {{ item.technicianAssigned ? 'Con técnico' : 'Sin técnico; requiere revisión' }} · {{ item.note }}</p>
+              <button type="button" class="mt-2 rounded bg-emerald-600 px-3 py-1.5 font-semibold text-white disabled:opacity-50" :disabled="isConfirmingBatchAction" @click="confirmBatchComplete">Confirmar todos los cierres</button>
+            </div>
+            <p v-if="batchActionError" class="mt-2 text-xs text-red-300" role="alert">{{ batchActionError }}</p>
+          </div>
         </template>
         <template v-else-if="message.structured?.type === 'services'">
           <p class="mb-3 font-semibold text-white">
             Servicios de {{ message.structured.subject }}
           </p>
+          <a v-if="message.structured.entityId" :href="`/dashboard/servicios?clientIdToOpen=${encodeURIComponent(message.structured.entityId)}`" class="mb-3 inline-flex rounded border border-white/15 px-3 py-1.5 text-xs text-gray-200 hover:bg-white/10">Configurar frecuencia y sedes en Servicios</a>
           <section v-for="(services, branch) in message.structured.branches" :key="branch" class="mb-3 last:mb-0">
             <h4 class="mb-2 text-xs font-semibold uppercase tracking-wide text-gray-400">
               {{ branch }}
@@ -2068,6 +2412,10 @@ const sendMessage = async () => {
                 {{ service.frecuencia || 'Frecuencia sin dato' }} ·
                 {{ service.estado || 'Estado sin dato' }}
               </p>
+              <p v-if="service.recurrence?.startDate" class="mt-1 text-xs text-gray-500">Inicio de recurrencia: {{ service.recurrence.startDate }} · {{ service.recurrence.visitsPerPeriod || 1 }} visita(s) por periodo</p>
+              <p v-if="service.recurrence?.startDate && getRecurrencePreviewDates(service.recurrence).length" class="mt-1 text-xs text-gray-400">Próximas fechas estimadas: {{ getRecurrencePreviewDates(service.recurrence).join(' · ') }}</p>
+              <p v-if="service.recurrence?.startDate" class="mt-1 text-[10px] text-gray-500">Cambiar esta configuración afecta la serie futura del servicio. Para mover una sola ocurrencia, edita esa visita desde Planeación.</p>
+              <button v-if="message.structured.entityId && service.id && authStore.canAccess('servicios', 'edit')" type="button" class="mt-2 rounded border border-red-500/40 px-2.5 py-1.5 text-xs text-red-200 hover:bg-red-500/10" @click="openAssistantRecurrenceEditor(message.structured.entityId, String(service.id))">Configurar frecuencia y sedes</button>
             </article>
           </section>
         </template>
@@ -2093,6 +2441,22 @@ const sendMessage = async () => {
             </p>
             <p class="mt-2 text-xs text-gray-300">{{ conflict.primera }}</p>
             <p class="text-xs text-gray-400">{{ conflict.segunda }}</p>
+            <div v-if="canEditPlanning" class="mt-3 flex flex-wrap gap-2">
+              <button type="button" class="rounded border border-emerald-400/40 px-2.5 py-1.5 text-xs text-emerald-100 hover:bg-emerald-500/10" @click="askForConflictSlots(conflict)">Buscar franja alternativa</button>
+              <button type="button" class="rounded border border-blue-400/40 px-2.5 py-1.5 text-xs text-blue-100 hover:bg-blue-500/10" @click="beginConflictReschedule(conflict, 'first')">Cambiar horario de primera</button>
+              <button type="button" class="rounded border border-blue-400/40 px-2.5 py-1.5 text-xs text-blue-100 hover:bg-blue-500/10" @click="beginConflictReschedule(conflict, 'second')">Cambiar horario de segunda</button>
+              <button type="button" class="rounded border border-amber-400/40 px-2.5 py-1.5 text-xs text-amber-100 hover:bg-amber-500/10" @click="reassignConflictTechnician(conflict, 'first')">Reemplazar técnico en primera</button>
+              <button type="button" class="rounded border border-amber-400/40 px-2.5 py-1.5 text-xs text-amber-100 hover:bg-amber-500/10" @click="reassignConflictTechnician(conflict, 'second')">Reemplazar técnico en segunda</button>
+            </div>
+          </article>
+        </template>
+        <template v-else-if="message.structured?.type === 'availability'">
+          <p class="mb-1 font-semibold text-white">Franjas sugeridas · {{ message.structured.subject }}</p>
+          <p class="mb-3 text-xs text-gray-400">Confirma cliente, sede y servicio al crear la visita. La disponibilidad se comprobará de nuevo al guardar.</p>
+          <article v-for="slot in message.structured.slots" :key="`${slot.date}-${slot.time}-${slot.technician}`" class="mb-2 rounded-md border border-white/10 bg-black/20 p-3">
+            <p class="font-medium text-gray-100">{{ formatAssistantDateTime(`${slot.date}T${slot.time}:00-05:00`) }} · {{ slot.technician }}</p>
+            <p class="mt-1 text-xs text-gray-400">{{ slot.rationale }}</p>
+            <button v-if="canEditPlanning" type="button" class="mt-2 rounded bg-red-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-600" @click="openAssistantCreateVisit(slot)">Preparar visita para esta franja</button>
           </article>
         </template>
         <template v-else-if="message.structured?.type === 'unassigned'">
@@ -2303,6 +2667,23 @@ const sendMessage = async () => {
       </div>
       <p class="mx-auto mt-2 max-w-4xl text-center text-[10px] leading-4 text-[var(--shell-muted)]">Gemini de Google procesa tu pregunta, las preguntas recientes y, en conversaciones largas, un resumen breve de preguntas, resultados y decisiones previas, además del contexto operativo mínimo. SISFUMI filtra del contexto correos, teléfonos, direcciones e identificaciones, y redacta algunos patrones de correo, celular e identificación escritos en la pregunta. En el nivel gratuito, Google puede usar solicitudes y respuestas para mejorar sus productos; evita escribir datos personales sensibles. Tus conversaciones se guardan hasta que las elimines desde el historial. Verifica la información antes de confirmar cambios. <a class="underline" href="https://ai.google.dev/gemini-api/docs/pricing" target="_blank" rel="noopener noreferrer">Ver condiciones de Gemini</a></p>
     </form>
+    <VisitFormModal
+      :show="showAssistantCreateVisit && planningStore.clientsReady"
+      :visit="null"
+      :selected-date="assistantCreateDate"
+      :initial-slot="assistantCreateSlot"
+      :original-visit="null"
+      :saving="isSavingAssistantVisit"
+      @close="showAssistantCreateVisit = false"
+      @save="saveAssistantVisit"
+    />
+    <ServiceFormModal
+      :show="showAssistantRecurrenceEditor"
+      :service="assistantRecurrenceService"
+      :service-index="assistantRecurrenceServiceIndex"
+      @close="showAssistantRecurrenceEditor = false"
+      @save="handleAssistantRecurrenceSaved"
+    />
     </main>
   </section>
 </template>

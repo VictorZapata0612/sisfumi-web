@@ -5792,6 +5792,99 @@ exports.confirmAssistantReschedule = protectedCall('planeacion', 'edit', { cors:
   }
 })
 
+exports.confirmAssistantBatchReschedule = protectedCall('planeacion', 'edit', { cors: true }, async (request) => {
+  assertVisitManager(request)
+  const items = request.data?.items
+  if (!Array.isArray(items) || items.length < 2 || items.length > 50) {
+    throw new HttpsError('invalid-argument', 'Selecciona entre 2 y 50 visitas para reprogramar en bloque.')
+  }
+  const normalized = items.map((item) => {
+    if (!item || typeof item.visitId !== 'string' || !item.visitId.trim() || item.visitId.includes('/')) throw new HttpsError('invalid-argument', 'Hay una visita no válida en la selección.')
+    return {
+      visitId: item.visitId,
+      expectedDate: parseAssistantRescheduleDateTime(item.expectedDateTime, 'La fecha actual'),
+      proposedDate: parseAssistantRescheduleDateTime(item.newDateTime, 'La nueva fecha'),
+      expectedStatus: typeof item.expectedStatus === 'string' ? item.expectedStatus : '',
+      expectedTechnicians: Array.isArray(item.expectedTechnicians) ? item.expectedTechnicians : null,
+    }
+  })
+  if (new Set(normalized.map((item) => item.visitId)).size !== normalized.length) throw new HttpsError('invalid-argument', 'La selección contiene visitas repetidas.')
+  if (normalized.some((item) => item.proposedDate <= new Date() || item.expectedDate.getTime() === item.proposedDate.getTime())) throw new HttpsError('invalid-argument', 'Cada nuevo horario debe ser futuro y distinto al actual.')
+  const movingIds = new Set(normalized.map((item) => item.visitId))
+  const refs = normalized.map((item) => db.collection('visitas').doc(item.visitId))
+  const actor = request.auth.token || {}
+  const saved = await db.runTransaction(async (transaction) => {
+    const snapshots = await transaction.getAll(...refs)
+    const records = new Map()
+    snapshots.forEach((snapshot) => {
+      if (!snapshot.exists) throw new HttpsError('not-found', `La visita ${snapshot.id} ya no existe.`)
+      const data = snapshot.data()
+      assertVisitZoneAccess(request, data)
+      if (data.estado_visita !== 'Programada') throw new HttpsError('failed-precondition', `La visita de ${data.nombre_cliente || 'un cliente'} ya no está programada.`)
+      records.set(snapshot.id, { ref: snapshot.ref, data })
+    })
+    for (const item of normalized) {
+      const current = getAssistantVisitDate(records.get(item.visitId).data.fecha_visita)
+      const currentData = records.get(item.visitId).data
+      const currentTechs = Array.isArray(currentData.fumigadores_asignados) ? currentData.fumigadores_asignados : []
+      if (!current || current.getTime() !== item.expectedDate.getTime() || item.expectedStatus !== currentData.estado_visita || !item.expectedTechnicians || JSON.stringify([...currentTechs].sort()) !== JSON.stringify([...item.expectedTechnicians].sort())) throw new HttpsError('failed-precondition', 'Una o más visitas cambiaron desde la vista previa. Actualiza Planeación.')
+    }
+    const conflictsByItem = new Map()
+    for (const item of normalized) {
+      const data = records.get(item.visitId).data
+      const techs = Array.isArray(data.fumigadores_asignados) ? data.fumigadores_asignados : []
+      if (!techs.length) continue
+      const duration = Number(data.duracion_minutos) || 60
+      if (duration <= 0 || duration > ASSISTANT_RESCHEDULE_MAX_DURATION_MINUTES) throw new HttpsError('failed-precondition', 'Una visita tiene duración inválida; no se puede comprobar el cruce.')
+      const start = item.proposedDate
+      const end = new Date(start.getTime() + duration * 60000)
+      const query = db.collection('visitas').where('fecha_visita', '>=', new Date(start.getTime() - ASSISTANT_RESCHEDULE_MAX_DURATION_MINUTES * 60000)).where('fecha_visita', '<=', end).limit(ASSISTANT_RESCHEDULE_MAX_SCAN + 1)
+      const nearby = await transaction.get(query)
+      if (nearby.size > ASSISTANT_RESCHEDULE_MAX_SCAN) throw new HttpsError('resource-exhausted', 'Hay demasiadas visitas para comprobar los cruces con seguridad.')
+      for (const candidate of nearby.docs) {
+        if (movingIds.has(candidate.id)) continue
+        const other = candidate.data()
+        if (['Realizada', 'Cancelada'].includes(other.estado_visita)) continue
+        const shared = techs.filter((name) => (other.fumigadores_asignados || []).includes(name))
+        const otherStart = getAssistantVisitDate(other.fecha_visita)
+        if (!shared.length || !otherStart) continue
+        const otherEnd = new Date(otherStart.getTime() + (Number(other.duracion_minutos) || 60) * 60000)
+        if (start < otherEnd && otherStart < end) throw new HttpsError('failed-precondition', `El horario propuesto para ${data.nombre_cliente || 'una visita'} se cruza con otra visita de ${shared.join(', ')}.`)
+      }
+      conflictsByItem.set(item.visitId, { start, end, techs, data })
+    }
+    for (let i = 0; i < normalized.length; i++) {
+      const firstItem = normalized[i]
+      const first = conflictsByItem.get(firstItem.visitId)
+      if (!first) continue
+      for (let j = i + 1; j < normalized.length; j++) {
+        const secondItem = normalized[j]
+        const second = conflictsByItem.get(secondItem.visitId)
+        if (second && first.techs.some((name) => second.techs.includes(name)) && first.start < second.end && second.start < first.end) {
+          throw new HttpsError('failed-precondition', 'Los horarios propuestos se cruzan entre visitas seleccionadas; cambia uno de los horarios.')
+        }
+      }
+    }
+    if (request.data?.preview === true) return normalized.map((item) => ({ visitId: item.visitId, before: item.expectedDate.toISOString(), after: item.proposedDate.toISOString(), client: records.get(item.visitId).data.nombre_cliente || null }))
+    const changes = normalized.map((item) => {
+      const record = records.get(item.visitId)
+      const current = getAssistantVisitDate(record.data.fecha_visita)
+      transaction.update(record.ref, { fecha_visita: admin.firestore.Timestamp.fromDate(item.proposedDate), updatedAt: admin.firestore.FieldValue.serverTimestamp(), updatedBy: request.auth.uid })
+      return { visitId: item.visitId, client: record.data.nombre_cliente || null, before: current.toISOString(), after: item.proposedDate.toISOString() }
+    })
+    transaction.set(db.collection('audit_logs').doc(), {
+      action: 'AI_ASSISTANT_BATCH_RESCHEDULE', details: `El usuario confirmó la reprogramación en bloque de ${changes.length} visitas desde el Asistente SISFUMI.`,
+      performedBy: request.auth.uid, performerEmail: actor.email || 'Desconocido', adminEmail: actor.email || 'Desconocido',
+      confirmedBy: { uid: request.auth.uid, email: actor.email || null, role: actor.role || 'Usuario' },
+      targetData: JSON.stringify(changes), changes, timestamp: admin.firestore.FieldValue.serverTimestamp(), userAgent: request.rawRequest?.headers['user-agent'] || 'Assistant UI',
+    })
+    return changes
+  })
+  return request.data?.preview === true
+    ? { changes: saved, message: 'Vista previa válida. Confirma para reprogramar todas las visitas seleccionadas.' }
+    : { changes: saved, message: `${saved.length} visitas reprogramadas. El cambio quedó registrado en auditoría.` }
+})
+
 // Confirmar acciones operativas del asistente sobre una visita. La interfaz
 // presenta la vista previa y el servidor vuelve a comprobar el estado antes de escribir.
 exports.confirmAssistantVisitAction = protectedCall('planeacion', 'edit', { cors: true, secrets: [googleClientSecret] }, async (request) => {
@@ -5902,6 +5995,48 @@ exports.confirmAssistantVisitAction = protectedCall('planeacion', 'edit', { cors
   }
   const { visitData: _visitData, ...safeResult } = result
   return { ...safeResult, calendarSync, message: action === 'cancel' ? `Visita cancelada; motivo y confirmación registrados en auditoría. Google Calendar: ${calendarSync}.` : action === 'complete' ? 'Visita cerrada con resultado y nota; la confirmación quedó registrada en auditoría.' : action === 'unassign' ? 'Técnico retirado de la visita; el cambio quedó registrado en auditoría.' : 'Técnico reemplazado; el cambio quedó registrado en auditoría.' }
+})
+
+exports.confirmAssistantBatchComplete = protectedCall('planeacion', 'edit', { cors: true }, async (request) => {
+  assertVisitManager(request)
+  const items = request.data?.items
+  if (!Array.isArray(items) || items.length < 2 || items.length > 50 || items.some((item) => !item || typeof item.visitId !== 'string' || !item.visitId.trim() || item.visitId.includes('/') || typeof item.note !== 'string' || !item.note.trim() || item.note.length > 2000 || typeof item.expectedDateTime !== 'string' || !Array.isArray(item.expectedTechnicians))) {
+    throw new HttpsError('invalid-argument', 'Envía entre 2 y 50 visitas válidas con un resultado para cada una.')
+  }
+  if (new Set(items.map((item) => item.visitId)).size !== items.length) throw new HttpsError('invalid-argument', 'La selección contiene visitas repetidas.')
+  const refs = items.map((item) => db.collection('visitas').doc(item.visitId))
+  const actor = request.auth.token || {}
+  const changes = await db.runTransaction(async (transaction) => {
+    const snapshots = await transaction.getAll(...refs)
+    const records = snapshots.map((snapshot) => {
+      if (!snapshot.exists) throw new HttpsError('not-found', `La visita ${snapshot.id} ya no existe.`)
+      const data = snapshot.data()
+      assertVisitZoneAccess(request, data)
+      if (data.estado_visita !== 'Programada') throw new HttpsError('failed-precondition', `La visita de ${data.nombre_cliente || 'un cliente'} ya cambió de estado.`)
+      return { snapshot, data }
+    })
+    records.forEach(({ snapshot, data }, index) => {
+      const expectedDate = parseAssistantRescheduleDateTime(items[index].expectedDateTime, 'La fecha de la vista previa')
+      const currentDate = getAssistantVisitDate(data.fecha_visita)
+      const currentTechs = Array.isArray(data.fumigadores_asignados) ? data.fumigadores_asignados : []
+      if (!currentDate || currentDate.getTime() !== expectedDate.getTime() || JSON.stringify([...currentTechs].sort()) !== JSON.stringify([...items[index].expectedTechnicians].sort())) {
+        throw new HttpsError('failed-precondition', 'Una o más visitas cambiaron desde la vista previa. Actualiza la agenda y prepara el cierre nuevamente.')
+      }
+    })
+    if (request.data?.preview === true) return records.map(({ snapshot, data }, index) => ({ visitId: snapshot.id, client: data.nombre_cliente || null, technicianAssigned: Array.isArray(data.fumigadores_asignados) && data.fumigadores_asignados.length > 0, note: items[index].note.trim() }))
+    const results = records.map(({ snapshot, data }, index) => {
+      const previous = data.notas_visita || ''
+      const next = [previous, `Resultado registrado desde el asistente: ${items[index].note.trim()}`].filter(Boolean).join('\n\n')
+      transaction.update(snapshot.ref, { estado_visita: 'Realizada', estado_facturacion: data.estado_facturacion || 'Pendiente', notas_visita: next, completedAt: admin.firestore.FieldValue.serverTimestamp(), completedBy: request.auth.uid, updatedAt: admin.firestore.FieldValue.serverTimestamp(), updatedBy: request.auth.uid })
+      return { visitId: snapshot.id, client: data.nombre_cliente || null, technicianAssigned: Array.isArray(data.fumigadores_asignados) && data.fumigadores_asignados.length > 0, before: { estado_visita: data.estado_visita, notas_visita: previous }, after: { estado_visita: 'Realizada', notas_visita: next } }
+    })
+    transaction.set(db.collection('audit_logs').doc(), { action: 'AI_ASSISTANT_BATCH_COMPLETE', details: `El usuario cerró ${results.length} visitas desde el Asistente SISFUMI.`, performedBy: request.auth.uid, performerEmail: actor.email || 'Desconocido', adminEmail: actor.email || 'Desconocido', confirmedBy: { uid: request.auth.uid, email: actor.email || null, role: actor.role || 'Usuario' }, targetData: JSON.stringify(results), changes: results, timestamp: admin.firestore.FieldValue.serverTimestamp(), userAgent: request.rawRequest?.headers['user-agent'] || 'Assistant UI' })
+    return results
+  })
+  const unassignedCount = changes.filter((item) => !item.technicianAssigned).length
+  return request.data?.preview === true
+    ? { changes, message: `Vista previa: ${changes.length} visitas. ${unassignedCount ? `${unassignedCount} no tenía técnico asignado.` : 'Todas tienen técnico asignado.'}` }
+    : { changes, message: `${changes.length} visitas cerradas con resultado. ${unassignedCount ? `${unassignedCount} no tenía técnico asignado; revísala${unassignedCount === 1 ? '' : 's'}. ` : ''}La operación quedó registrada en auditoría.` }
 })
 
 exports.confirmAssistantAssignments = protectedCall('planeacion', 'edit', { cors: true }, async (request) => {

@@ -504,9 +504,11 @@ export async function getAgentEntityContext(
       branchNames.set(name, name)
     })
     const services = (profile.serviceSheet?.services || []).map((service) => ({
+      id: (service as { id?: string }).id,
       tipo: service.tipo_servicio,
       frecuencia: service.frecuencia,
       estado: service.estado_servicio,
+      recurrence: (service as { recurrence?: { unit?: string; interval?: number; startDate?: string; visitsPerPeriod?: number; preferredDays?: number[]; allowWeekends?: boolean } }).recurrence,
       sucursales: (service.sucursales_asignadas || []).map(
         (branch) => branchNames.get(branch) || branch,
       ),

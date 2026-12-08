@@ -6,6 +6,7 @@ import { useServicesStore } from '@/stores/services'
 import { useAuthStore } from '@/stores/auth'
 import { useSettingsStore } from '@/stores/settings'
 import { useToast } from '@/composables/useToast'
+import { getRecurrencePreviewDates } from '@/agent/recurrencePreview'
 
 const props = defineProps<{
   show: boolean
@@ -48,6 +49,16 @@ const form = ref<Service>({
   sucursales_asignadas: [],
 })
 const preferredDaysText = ref('')
+const recurrencePreview = computed(() => {
+  const weekly = ['SEMANAL', 'QUINCENAL'].includes(form.value.frecuencia)
+  const preferredDays = preferredDaysText.value.split(',').map((day) => Number(day.trim())).filter(Number.isInteger)
+  return getRecurrencePreviewDates({
+    ...form.value.recurrence,
+    unit: weekly ? 'WEEK' : 'MONTH',
+    interval: form.value.frecuencia === 'QUINCENAL' || form.value.frecuencia === 'BIMENSUAL' ? 2 : form.value.frecuencia === 'TRIMESTRAL' ? 3 : form.value.frecuencia === 'SEMESTRAL' ? 6 : form.value.frecuencia === 'ANUAL' ? 12 : 1,
+    preferredDays,
+  }, 5)
+})
 
 const serviceTypesList = computed(() => {
   const types = settingsStore.businessData?.serviceTypes || []
@@ -392,6 +403,12 @@ const handleSave = async () => {
               <input v-model.number="form.billing!.additionalVisitValue" type="number" min="0"
                 id="additionalVisitValue" class="input-field-dark w-full" />
             </div>
+          </div>
+          <div v-if="form.frecuencia !== 'UNICA' && form.frecuencia !== 'Ocasional'" class="mt-3 rounded-md border border-[var(--shell-border)] bg-[var(--shell-input)] p-3">
+            <p class="text-xs font-semibold text-[var(--shell-text)]">Vista previa de próximas ocurrencias</p>
+            <p v-if="recurrencePreview.length" class="mt-1 text-xs text-[var(--shell-muted)]">{{ recurrencePreview.join(' · ') }} · Se generarán para cada sede seleccionada.</p>
+            <p v-else class="mt-1 text-xs text-[var(--shell-muted)]">Indica una fecha inicial válida para previsualizar las próximas ocurrencias.</p>
+            <p class="mt-2 text-[10px] text-[var(--shell-muted)]">Guardar modifica la serie futura del servicio. Una ocurrencia puntual se cambia desde su visita en Planeación.</p>
           </div>
         </section>
 
