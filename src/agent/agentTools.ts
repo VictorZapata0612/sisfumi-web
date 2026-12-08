@@ -27,7 +27,8 @@ export const isAssignmentProposalQuestion = (question: string) => {
   const cleanQ = question.replace(/sin asignar|no asignad[oa]s?/gi, '')
 
   // Verbos explícitos de acción / propuesta
-  const hasProposalVerb = /\b(proponer|prop[oó]n|sugerir|sugiere|recomendar|recomienda|asignar|asigna|asígnale|c[uú]brela|cubrir|cambia|quita|cancela)\b/i.test(cleanQ)
+  const asksForAvailableTechniciansForUnassigned = /\b(busca|buscar|encontrar|encuentra)\b.{0,45}\b(técnic[oa]s?|tecnic[oa]s?)\b.{0,50}\b(disponibles?|libres?)\b.{0,60}\b(visitas?)\b.{0,30}\bsin asignar\b/i.test(question)
+  const hasProposalVerb = asksForAvailableTechniciansForUnassigned || /\b(proponer|prop[oó]n|sugerir|sugiere|recomendar|recomienda|asignar|asigna|asígnale|c[uú]brela|cubrir|cambia|quita|cancela)\b/i.test(cleanQ)
 
   // Sujetos de la acción
   const targetsAssignment = /\b(técnic[oa]s?|tecnic[oa]s?|visitas?|primera|segunda|esta|esa|selección|seleccion|propuesta)\b/i.test(cleanQ)
@@ -620,10 +621,20 @@ const getPlanningDateRange = (question: string) => {
     end = bogotaMidnight(start.getUTCFullYear(), start.getUTCMonth() + 2, 1)
   } else {
     const match = normalized.match(/(\d{1,2})\s+de\s+(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)/)
-    if (!match) return null
     const months = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre']
-    start.setUTCFullYear(today.year, months.indexOf(match[2] || ''), Number(match[1]))
-    end = addUtcDays(start, 1)
+    if (match) {
+      start.setUTCFullYear(today.year, months.indexOf(match[2] || ''), Number(match[1]))
+      end = addUtcDays(start, 1)
+    } else {
+      // También aceptar un mes completo (“visitas de octubre”), incluso cuando
+      // Gemini no clasifica y el asistente usa su enrutamiento local.
+      const monthMatch = normalized.match(/\b(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)(?:\s+(?:de|del)\s+(\d{4}))?\b/)
+      if (!monthMatch) return null
+      const monthIndex = months.indexOf(monthMatch[1] || '')
+      const year = Number(monthMatch[2]) || today.year
+      const monthStart = bogotaMidnight(year, monthIndex + 1, 1)
+      return { startDateISO: monthStart.toISOString(), endDateISO: bogotaMidnight(year, monthIndex + 2, 1).toISOString() }
+    }
   }
 
   return { startDateISO: start.toISOString(), endDateISO: end.toISOString() }

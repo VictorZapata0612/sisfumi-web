@@ -9,6 +9,7 @@ import { useSettingsStore } from '@/stores/settings'
 import VisitFormModal from '@/components/VisitFormModal.vue'
 import { useServicesStore } from '@/stores/services'
 import ServiceFormModal from '@/components/ServiceFormModal.vue'
+import ClientFormModal from '@/components/ClientFormModal.vue'
 import { getRecurrencePreviewDates } from '@/agent/recurrencePreview'
 import { functions } from '@/firebase/config'
 import {
@@ -181,12 +182,22 @@ const isConfirmingReschedule = ref(false)
 const rescheduleRequestId = ref(0)
 const isApplyingVisitAction = ref(false)
 const showAssistantCreateVisit = ref(false)
+const assistantEditingVisit = ref<Visit | null>(null)
 const isSavingAssistantVisit = ref(false)
 const assistantCreateDate = ref<Date | null>(new Date())
 const assistantCreateSlot = ref<{ date: string; time: string; technician: string | null } | null>(null)
 const showAssistantRecurrenceEditor = ref(false)
 const assistantRecurrenceService = ref<import('@/stores/services').Service | null>(null)
 const assistantRecurrenceServiceIndex = ref(-1)
+const showAssistantClientEditor = ref(false)
+const assistantClientId = ref<string | null>(null)
+const showAssistantTemplateManager = ref(false)
+const templateSearch = ref('')
+const templateDraft = ref<{ id?: string; name: string; body: string } | null>(null)
+const templateSaving = ref(false)
+const filteredAssistantTemplates = computed(() => planningStore.visitTemplates.filter((template) =>
+  `${template.templateName} ${template.notas_visita || ''}`.toLocaleLowerCase('es-CO').includes(templateSearch.value.toLocaleLowerCase('es-CO')),
+))
 type BatchRescheduleItem = { visitId: string; client: string; expectedDateTime: string; expectedStatus: string; expectedTechnicians: string[]; newDateTime: string }
 type BatchCompleteItem = { visitId: string; client: string; expectedDateTime: string; expectedTechnicians: string[]; note: string }
 const batchRescheduleItems = ref<Record<string, BatchRescheduleItem>>({})
@@ -410,7 +421,18 @@ const saveConversationHistory = async () => {
   if (!conversationRef) return
 
   try {
-    const messagesToSave = messages.value.slice(-20)
+    // Firestore rechaza `undefined` incluso en propiedades opcionales anidadas.
+    // Los resultados estructurados del asistente pueden incluirlas al armarse.
+    const withoutUndefined = (value: unknown): unknown => {
+      if (Array.isArray(value)) return value.map(withoutUndefined).filter((item) => item !== undefined)
+      if (value && typeof value === 'object' && !(value instanceof Date)) {
+        return Object.fromEntries(Object.entries(value as Record<string, unknown>)
+          .filter(([, item]) => item !== undefined)
+          .map(([key, item]) => [key, withoutUndefined(item)]))
+      }
+      return value
+    }
+    const messagesToSave = withoutUndefined(messages.value.slice(-20)) as ChatMessage[]
     const current = conversations.value.find((conversation) => conversation.id === activeConversationId.value)
     const conversationUpdate = {
       title: current?.title === 'Nuevo chat' ? titleFromMessages(messagesToSave) : current?.title || titleFromMessages(messagesToSave),
@@ -464,7 +486,8 @@ const saveAssistantVisit = async (visitData: Omit<Visit, 'id'> & { id?: string }
     await planningStore.saveVisit(visitData)
     showAssistantCreateVisit.value = false
     assistantCreateSlot.value = null
-    await appendAssistantMessage({ role: 'assistant', content: `Visita creada para ${visitData.nombre_cliente} el ${formatAssistantDateTime(new Date(visitData.fecha_visita).toISOString())}. El guardado quedó en SisFumi; Google Calendar se actualiza según la configuración de sincronización.`, sourceLabel: 'Planeación · visita creada', resultKind: 'fact' })
+    await appendAssistantMessage({ role: 'assistant', content: `${visitData.id ? 'Visita actualizada' : 'Visita creada'} para ${visitData.nombre_cliente} el ${formatAssistantDateTime(new Date(visitData.fecha_visita).toISOString())}. SisFumi guardó los cambios; Google Calendar se actualiza según la configuración de sincronización.`, sourceLabel: visitData.id ? 'Planeación · visita actualizada' : 'Planeación · visita creada', resultKind: 'fact' })
+    assistantEditingVisit.value = null
   } catch (requestError) {
     await appendAssistantMessage({ role: 'assistant', content: requestError instanceof Error ? requestError.message : 'No se pudo crear la visita.', sourceLabel: 'Planeación · error', resultKind: 'insufficient' })
   } finally {
@@ -481,13 +504,43 @@ const openAssistantRecurrenceEditor = async (clientId: string, serviceId?: strin
     await Promise.all([servicesStore.fetchClients(), settingsStore.fetchBusinessData()])
     await servicesStore.fetchServiceSheet(clientId)
     const index = servicesStore.serviceSheet?.services.findIndex((service) => serviceId ? service.id === serviceId : false) ?? -1
-    if (index < 0 || !servicesStore.serviceSheet?.services[index]) throw new Error('No encontré el servicio para editar. Abre la ficha en Servicios y selecciónalo nuevamente.')
+    if (serviceId && (index < 0 || !servicesStore.serviceSheet?.services[index])) throw new Error('No encontré el servicio para editar. Abre la ficha en Servicios y selecciónalo nuevamente.')
     assistantRecurrenceServiceIndex.value = index
-    assistantRecurrenceService.value = servicesStore.serviceSheet.services[index]!
+    assistantRecurrenceService.value = index >= 0 ? servicesStore.serviceSheet!.services[index]! : null
     showAssistantRecurrenceEditor.value = true
   } catch (requestError) {
     await appendAssistantMessage({ role: 'assistant', content: requestError instanceof Error ? requestError.message : 'No se pudo cargar la recurrencia del servicio.', sourceLabel: 'Servicios', resultKind: 'insufficient' })
   }
+}
+
+const openAssistantClientEditor = async (clientId: string | null = null) => {
+  if (!authStore.canAccess('clientes', clientId ? 'edit' : 'create')) {
+    await appendAssistantMessage({ role: 'assistant', content: 'Tu usuario no tiene permiso para crear o editar clientes.', sourceLabel: 'Clientes · permisos', resultKind: 'insufficient' })
+    return
+  }
+  assistantClientId.value = clientId
+  showAssistantClientEditor.value = true
+}
+
+const openAssistantTemplateManager = async () => {
+  await planningStore.fetchVisitTemplates()
+  showAssistantTemplateManager.value = true
+}
+
+const saveAssistantTemplate = async () => {
+  if (!templateDraft.value || !['Administrador', 'Jefe'].includes(authStore.userRole || '') || templateSaving.value) return
+  templateSaving.value = true
+  try {
+    await planningStore.saveVisitTemplate({ id: templateDraft.value.id, templateName: templateDraft.value.name.trim(), tipo_visita: '', notesOnly: true, notas_visita: templateDraft.value.body.trim() })
+    templateDraft.value = null
+  } catch (requestError) {
+    await appendAssistantMessage({ role: 'assistant', content: requestError instanceof Error ? requestError.message : 'No se pudo guardar la plantilla.', sourceLabel: 'Notas · error', resultKind: 'insufficient' })
+  } finally { templateSaving.value = false }
+}
+
+const archiveAssistantTemplate = async (id: string) => {
+  if (!['Administrador', 'Jefe'].includes(authStore.userRole || '')) return
+  await planningStore.deleteVisitTemplate(id)
 }
 
 const handleAssistantRecurrenceSaved = async () => {
@@ -1892,6 +1945,15 @@ const sendMessage = async () => {
   messages.value.push({ role: 'user', content })
   await saveConversationHistory()
   await scrollToBottom()
+  if (/\b(crear|registrar|agregar)\b.{0,35}\b(cliente|sede|sucursal)\b/i.test(content) && authStore.canAccess('clientes', 'create')) {
+    await appendAssistantMessage({ role: 'assistant', content: 'Completa los datos del cliente y sus sedes. El formulario valida campos obligatorios y el NIT duplicado antes de guardar.', sourceLabel: 'Clientes · nuevo registro', resultKind: 'guidance' })
+    await openAssistantClientEditor()
+    return
+  }
+  if (/\b(plantillas? de notas|plantillas? de visita|administrar plantillas)\b/i.test(content)) {
+    await openAssistantTemplateManager()
+    return
+  }
   if (/\b(crear|programar|agendar|reservar)\b.{0,50}\b(visita|servicio)\b/i.test(content)) {
     await appendAssistantMessage({ role: 'assistant', content: 'Abro el formulario de Planeación para completar cliente, sede, servicio, horario, técnico y nota. El formulario revisará los datos antes de guardar.', sourceLabel: 'Planeación · nueva visita', resultKind: 'guidance' })
     await openAssistantCreateVisit()
@@ -1979,7 +2041,7 @@ const sendMessage = async () => {
       }
       | null
 
-    if (/\b(disponible|disponibilidad|huecos?|franjas?|horarios?|reservar)\b/i.test(effectiveQuestion) && operationalContext.agendaConsultada) {
+    if (/\b(disponible|disponibilidad|huecos?|franjas?|horarios?|reservar)\b/i.test(effectiveQuestion) && operationalContext.agendaConsultada && !operationalContext.propuestaAsignacion) {
       await appendAssistantMessage(formatAvailableSlots(operationalContext.agendaConsultada, intent.dateStart || getBogotaDateISO()))
       return
     }
@@ -2216,6 +2278,7 @@ const sendMessage = async () => {
           <p class="mb-3 font-semibold text-white">Ficha del cliente · {{ message.structured.subject }}</p>
           <a v-if="message.structured.entityId" :href="`/dashboard/clientes?clientIdToOpen=${encodeURIComponent(message.structured.entityId)}`"
             class="mb-3 inline-flex rounded border border-white/15 px-3 py-1.5 text-xs text-gray-200 hover:bg-white/10">Abrir ficha en Clientes</a>
+          <button v-if="message.structured.entityId && authStore.canAccess('clientes', 'edit')" type="button" class="mb-3 ml-2 inline-flex rounded border border-red-500/40 px-3 py-1.5 text-xs text-red-200 hover:bg-red-500/10" @click="openAssistantClientEditor(message.structured.entityId)">Actualizar cliente o sedes</button>
           <div class="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
             <article v-for="metric in message.structured.metrics" :key="metric.label"
               class="rounded-md border border-white/10 bg-black/20 p-2">
@@ -2327,6 +2390,7 @@ const sendMessage = async () => {
                 <textarea v-model="batchCompleteItems[String(visit.id)]!.note" rows="2" class="mt-1 w-full rounded border border-white/15 bg-black/30 px-2 py-1.5 text-xs text-white" @input="batchCompletePreview = null"></textarea>
               </div>
               <div v-if="canEditPlanning && visit.id && visit.estado === 'Programada'" class="mt-3 flex flex-wrap gap-2">
+                <button type="button" class="rounded border border-blue-500/40 px-2.5 py-1.5 text-xs text-blue-200 hover:bg-blue-500/10" @click="assistantEditingVisit = visit as unknown as Visit; showAssistantCreateVisit = true">Editar nota de visita</button>
                 <button type="button" class="rounded border border-emerald-500/40 px-2.5 py-1.5 text-xs text-emerald-200 hover:bg-emerald-500/10 disabled:opacity-50"
                   :disabled="isApplyingVisitAction" @click="confirmAssistantVisitAction(visit, 'complete')">Cerrar con resultado</button>
                 <button v-if="hasAssignedTechnicians(visit.fumigadores_asignados)" type="button" class="rounded border border-amber-500/40 px-2.5 py-1.5 text-xs text-amber-200 hover:bg-amber-500/10 disabled:opacity-50"
@@ -2401,6 +2465,7 @@ const sendMessage = async () => {
             Servicios de {{ message.structured.subject }}
           </p>
           <a v-if="message.structured.entityId" :href="`/dashboard/servicios?clientIdToOpen=${encodeURIComponent(message.structured.entityId)}`" class="mb-3 inline-flex rounded border border-white/15 px-3 py-1.5 text-xs text-gray-200 hover:bg-white/10">Configurar frecuencia y sedes en Servicios</a>
+          <button v-if="message.structured.entityId && authStore.canAccess('servicios', 'edit')" type="button" class="mb-3 ml-2 inline-flex rounded border border-red-500/40 px-3 py-1.5 text-xs text-red-200 hover:bg-red-500/10" @click="openAssistantRecurrenceEditor(message.structured.entityId)">Crear servicio contratado</button>
           <section v-for="(services, branch) in message.structured.branches" :key="branch" class="mb-3 last:mb-0">
             <h4 class="mb-2 text-xs font-semibold uppercase tracking-wide text-gray-400">
               {{ branch }}
@@ -2669,12 +2734,12 @@ const sendMessage = async () => {
     </form>
     <VisitFormModal
       :show="showAssistantCreateVisit && planningStore.clientsReady"
-      :visit="null"
+      :visit="assistantEditingVisit"
       :selected-date="assistantCreateDate"
       :initial-slot="assistantCreateSlot"
-      :original-visit="null"
+      :original-visit="assistantEditingVisit"
       :saving="isSavingAssistantVisit"
-      @close="showAssistantCreateVisit = false"
+      @close="showAssistantCreateVisit = false; assistantEditingVisit = null"
       @save="saveAssistantVisit"
     />
     <ServiceFormModal
@@ -2684,6 +2749,28 @@ const sendMessage = async () => {
       @close="showAssistantRecurrenceEditor = false"
       @save="handleAssistantRecurrenceSaved"
     />
+    <ClientFormModal
+      :show="showAssistantClientEditor"
+      :client-id="assistantClientId"
+      @close="showAssistantClientEditor = false"
+      @save="async () => { showAssistantClientEditor = false; await appendAssistantMessage({ role: 'assistant', content: assistantClientId ? 'Cliente actualizado. Verifica en su ficha las sedes y datos de contacto guardados.' : 'Cliente creado. El formulario validó los campos requeridos y el NIT antes del registro.', sourceLabel: 'Clientes · guardado', resultKind: 'fact' }) }"
+    />
+    <div v-if="showAssistantTemplateManager" class="fixed inset-0 z-[100] grid place-items-center bg-black/70 p-4" role="dialog" aria-modal="true" aria-label="Plantillas de notas">
+      <section class="w-full max-w-xl rounded-xl border border-white/15 bg-slate-900 p-4 text-white shadow-2xl">
+        <header class="flex items-center justify-between"><h2 class="text-lg font-semibold">Plantillas de notas</h2><button type="button" class="rounded px-2 py-1 text-gray-300 hover:bg-white/10" @click="showAssistantTemplateManager = false">Cerrar</button></header>
+        <input v-model="templateSearch" class="mt-3 w-full rounded border border-white/15 bg-black/20 px-3 py-2 text-sm" placeholder="Buscar por nombre o contenido…" aria-label="Buscar plantillas">
+        <div class="mt-3 max-h-60 space-y-2 overflow-y-auto">
+          <article v-for="template in filteredAssistantTemplates" :key="template.id" class="rounded border border-white/10 p-3">
+            <div class="flex items-center justify-between gap-2"><strong class="text-sm">{{ template.templateName }}</strong><div v-if="['Administrador','Jefe'].includes(authStore.userRole || '')" class="flex gap-2"><button type="button" class="text-xs text-blue-200 underline" @click="templateDraft = { id: template.id, name: template.templateName, body: template.notas_visita || '' }">Editar</button><button type="button" class="text-xs text-red-200 underline" @click="archiveAssistantTemplate(template.id)">Archivar</button></div></div>
+            <p class="mt-1 whitespace-pre-wrap text-xs text-gray-300">{{ template.notas_visita }}</p>
+          </article>
+          <p v-if="!filteredAssistantTemplates.length" class="py-4 text-center text-sm text-gray-400">No hay plantillas que coincidan.</p>
+        </div>
+        <button v-if="['Administrador','Jefe'].includes(authStore.userRole || '')" type="button" class="mt-3 rounded border border-red-500/40 px-3 py-2 text-xs text-red-100" @click="templateDraft = { name: '', body: '' }">Nueva plantilla</button>
+        <div v-if="templateDraft" class="mt-3 space-y-2 rounded border border-white/10 p-3"><input v-model="templateDraft.name" class="w-full rounded border border-white/15 bg-black/20 px-3 py-2 text-sm" placeholder="Nombre"><textarea v-model="templateDraft.body" rows="4" class="w-full rounded border border-white/15 bg-black/20 px-3 py-2 text-sm" placeholder="Texto de la nota"></textarea><div class="flex justify-end gap-2"><button type="button" class="rounded border border-white/15 px-3 py-1.5 text-xs" @click="templateDraft = null">Cancelar</button><button type="button" class="rounded bg-red-700 px-3 py-1.5 text-xs disabled:opacity-50" :disabled="templateSaving || !templateDraft.name.trim() || !templateDraft.body.trim()" @click="saveAssistantTemplate">{{ templateSaving ? 'Guardando…' : 'Guardar plantilla' }}</button></div></div>
+        <p v-else-if="!['Administrador','Jefe'].includes(authStore.userRole || '')" class="mt-3 text-xs text-gray-400">Tu perfil puede consultar plantillas. Solo Administrador o Jefe puede crearlas, editarlas o archivarlas.</p>
+      </section>
+    </div>
     </main>
   </section>
 </template>

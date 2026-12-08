@@ -614,7 +614,21 @@ exports.classifyAssistantIntent = onCall(
           'El proyecto de Gemini asociado a la clave no tiene saldo prepago. Para usar el nivel gratuito, configura una clave de un proyecto de Google AI Studio sin facturación vinculada.',
         )
       }
-      throw new HttpsError('failed-precondition', 'Gemini no pudo interpretar la solicitud. Verifica la clave y el modelo configurados.')
+      let providerMessage = ''
+      try {
+        const parsedDetails = JSON.parse(details)
+        providerMessage = typeof parsedDetails?.error?.message === 'string' ? parsedDetails.error.message : ''
+      } catch { /* Gemini puede devolver texto plano en errores de gateway. */ }
+      const safeProviderMessage = providerMessage
+        .replace(/AIza[\w-]{20,}/g, '[clave oculta]')
+        .replace(/\s+/g, ' ')
+        .slice(0, 240)
+      throw new HttpsError(
+        'failed-precondition',
+        safeProviderMessage
+          ? `Gemini rechazó la solicitud (${response.status}): ${safeProviderMessage}`
+          : `Gemini no pudo interpretar la solicitud (HTTP ${response.status}). Revisa GEMINI_MODEL y los registros de Cloud Functions.`,
+      )
     }
 
     const result = await response.json()

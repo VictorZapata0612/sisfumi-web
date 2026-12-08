@@ -1650,7 +1650,7 @@ const handleQuickComplete = (visit: Visit) => {
     <dialog ref="externalDialog" class="planning-panel external-dialog" aria-labelledby="external-title">
       <header class="external-heading flex items-start justify-between gap-3 p-4">
         <div><p class="text-xs text-[var(--shell-muted)]">Google Calendar</p><h2 id="external-title" class="text-lg font-bold">{{ externalEvent?.title }}</h2></div>
-        <button type="button" autofocus aria-label="Cerrar evento" class="rounded-lg border border-[var(--shell-border)] px-3 py-1" @click="externalDialog?.close()">✕</button>
+        <button type="button" aria-label="Cerrar evento" class="rounded-lg border border-[var(--shell-border)] px-3 py-1" @click="externalDialog?.close()">✕</button>
       </header>
       <dl v-if="externalEvent" class="grid gap-3 p-4 text-sm sm:grid-cols-2">
         <div><dt class="text-[var(--shell-muted)]">Inicio</dt><dd class="font-semibold">{{ externalEvent.start.toLocaleString('es-CO', { dateStyle: 'medium', timeStyle: 'short' }) }}</dd></div>
