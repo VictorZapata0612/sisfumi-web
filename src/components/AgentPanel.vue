@@ -156,6 +156,20 @@ const rescheduleError = ref('')
 const isPreviewingReschedule = ref(false)
 const isConfirmingReschedule = ref(false)
 const rescheduleRequestId = ref(0)
+const isApplyingVisitAction = ref(false)
+const projectedAssignmentLoads = computed(() => {
+  const additions = new Map<string, number>()
+  Object.values(selectedAssignments.value).forEach((technician) => additions.set(technician, (additions.get(technician) || 0) + 1))
+  return [...additions.entries()].map(([technician, added]) => {
+    const candidate = messages.value
+      .filter((message) => message.structured?.type === 'proposal')
+      .flatMap((message) => message.structured?.sections || [])
+      .flatMap((section) => section.items)
+      .find((item) => item.tecnico === technician)
+    const current = Number(candidate?.visitasActivas) || 0
+    return { technician, added, current, projected: current + added }
+  })
+})
 
 const getConversationsRef = () => authStore.user?.uid
   ? collection(db, 'users', authStore.user.uid, 'agent_conversations')
@@ -784,6 +798,40 @@ const confirmReschedule = async () => {
   }
 }
 
+const confirmAssistantVisitAction = async (visit: Record<string, unknown>, action: 'complete' | 'cancel' | 'unassign' | 'reassign') => {
+  if (!canEditPlanning.value || isApplyingVisitAction.value) return
+  const visitId = typeof visit.id === 'string' ? visit.id : ''
+  const expectedStatus = String(visit.estado || visit.estado_visita || '')
+  const expectedDate = dateFromAssistantValue(visit.fecha_visita)
+  const expectedTechnicians = Array.isArray(visit.fumigadores_asignados)
+    ? visit.fumigadores_asignados.filter((name): name is string => typeof name === 'string')
+    : []
+  if (!visitId || !expectedDate || expectedStatus !== 'Programada') return
+
+  const technician = action === 'reassign' ? window.prompt('Nombre exacto del técnico de reemplazo:')?.trim() : ''
+  if (action === 'reassign' && !technician) return
+  const reason = action === 'cancel' ? window.prompt('Motivo de cancelación (obligatorio):')?.trim() : ''
+  if (action === 'cancel' && !reason) return
+  const note = action === 'complete' ? window.prompt('Resultado u observaciones para cerrar la visita:')?.trim() : ''
+  if (action === 'complete' && !note) return
+  const summary = action === 'cancel' ? `Cancelar visita de ${String(visit.cliente || visit.nombre_cliente || 'cliente')} · Motivo: ${reason}`
+    : action === 'complete' ? `Cerrar visita de ${String(visit.cliente || visit.nombre_cliente || 'cliente')} como realizada · Nota: ${note}`
+      : action === 'unassign' ? `Retirar ${expectedTechnicians.join(', ') || 'el técnico actual'} de la visita`
+        : `Reemplazar ${expectedTechnicians.join(', ') || 'el técnico actual'} por ${technician}`
+  if (!window.confirm(`${summary}\n\nSe volverá a validar el estado y los permisos antes de guardar. ¿Confirmas?`)) return
+
+  isApplyingVisitAction.value = true
+  try {
+    const apply = httpsCallable(functions, 'confirmAssistantVisitAction')
+    const result = await apply({ visitId, action, expectedStatus, expectedDateTime: expectedDate.toISOString(), expectedTechnicians, ...(technician ? { technician } : {}), ...(reason ? { reason } : {}), ...(note ? { note } : {}) }) as { data?: { message?: string } }
+    await appendAssistantMessage({ role: 'assistant', content: result.data?.message || 'Cambio confirmado y registrado en auditoría.', sourceLabel: 'Planeación · cambio confirmado', resultKind: 'fact' })
+  } catch (requestError) {
+    await appendAssistantMessage({ role: 'assistant', content: requestError instanceof Error ? requestError.message : 'No se pudo confirmar el cambio. Actualiza la agenda y vuelve a intentarlo.', sourceLabel: 'Planeación · cambio no aplicado', resultKind: 'insufficient' })
+  } finally {
+    isApplyingVisitAction.value = false
+  }
+}
+
 const getOperationalContext = async (question: string, intent: AssistantIntentResult) => {
   const asksUnassigned = intent.intent === 'unassigned_visits' || isUnassignedVisitsQuestion(question)
   const asksWorkload = intent.intent === 'technician_workload' || isTechnicianWorkloadQuestion(question)
@@ -1193,6 +1241,7 @@ const formatPlanning = (
     if (Number.isNaN(date.getTime())) return 'Fecha sin dato'
     return new Intl.DateTimeFormat('es-CO', {
       day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit',
+      timeZone: 'America/Bogota',
     }).format(date)
   }
 
@@ -1950,6 +1999,16 @@ const sendMessage = async () => {
                 Sucursal: {{ visit.sucursal || 'Sucursal sin dato' }}
               </p>
               <p v-if="visit.zona" class="text-xs text-gray-500">{{ visit.zona }}</p>
+              <div v-if="canEditPlanning && visit.id && visit.estado === 'Programada'" class="mt-3 flex flex-wrap gap-2">
+                <button type="button" class="rounded border border-emerald-500/40 px-2.5 py-1.5 text-xs text-emerald-200 hover:bg-emerald-500/10 disabled:opacity-50"
+                  :disabled="isApplyingVisitAction" @click="confirmAssistantVisitAction(visit, 'complete')">Cerrar con resultado</button>
+                <button v-if="visit.fumigadores_asignados?.length" type="button" class="rounded border border-amber-500/40 px-2.5 py-1.5 text-xs text-amber-200 hover:bg-amber-500/10 disabled:opacity-50"
+                  :disabled="isApplyingVisitAction" @click="confirmAssistantVisitAction(visit, 'unassign')">Retirar técnico</button>
+                <button type="button" class="rounded border border-amber-500/40 px-2.5 py-1.5 text-xs text-amber-200 hover:bg-amber-500/10 disabled:opacity-50"
+                  :disabled="isApplyingVisitAction" @click="confirmAssistantVisitAction(visit, 'reassign')">{{ visit.fumigadores_asignados?.length ? 'Reemplazar técnico' : 'Asignar técnico' }}</button>
+                <button type="button" class="rounded border border-red-500/40 px-2.5 py-1.5 text-xs text-red-200 hover:bg-red-500/10 disabled:opacity-50"
+                  :disabled="isApplyingVisitAction" @click="confirmAssistantVisitAction(visit, 'cancel')">Cancelar con motivo</button>
+              </div>
               <button v-if="canEditPlanning && visit.id && visit.estado === 'Programada' && rescheduleDraft?.visitId !== visit.id"
                 type="button" class="mt-3 rounded border border-red-500/40 px-3 py-1.5 text-xs font-semibold text-red-200 transition hover:bg-red-500/10"
                 @click="beginReschedule(visit)">
@@ -2133,6 +2192,9 @@ const sendMessage = async () => {
             <p class="mt-2 text-xs text-yellow-200">
               Revisa cuidadosamente la selección. La confirmación validará nuevamente permisos, estado y cruces horarios
               en el backend.
+            </p>
+            <p v-if="projectedAssignmentLoads.length" class="mt-2 text-xs text-blue-100">
+              Carga estimada después de asignar: {{ projectedAssignmentLoads.map((item) => `${item.technician}: ${item.current} → ${item.projected} visitas activas`).join(' · ') }}.
             </p>
             <div class="mt-3 flex gap-2">
               <button type="button"

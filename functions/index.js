@@ -5792,6 +5792,118 @@ exports.confirmAssistantReschedule = protectedCall('planeacion', 'edit', { cors:
   }
 })
 
+// Confirmar acciones operativas del asistente sobre una visita. La interfaz
+// presenta la vista previa y el servidor vuelve a comprobar el estado antes de escribir.
+exports.confirmAssistantVisitAction = protectedCall('planeacion', 'edit', { cors: true, secrets: [googleClientSecret] }, async (request) => {
+  assertVisitManager(request)
+  const { visitId, action, expectedStatus, expectedTechnicians, expectedDateTime, technician, reason, note } = request.data || {}
+  if (typeof visitId !== 'string' || !visitId.trim() || visitId.includes('/')) {
+    throw new HttpsError('invalid-argument', 'Se requiere un ID de visita válido.')
+  }
+  if (!['complete', 'cancel', 'unassign', 'reassign'].includes(action)) {
+    throw new HttpsError('invalid-argument', 'La acción solicitada no está permitida.')
+  }
+  if (typeof expectedStatus !== 'string' || !Array.isArray(expectedTechnicians)) {
+    throw new HttpsError('invalid-argument', 'La vista previa de la visita está incompleta; vuelve a consultar Planeación.')
+  }
+  const expectedDate = parseAssistantRescheduleDateTime(expectedDateTime, 'La fecha de la vista previa')
+  if (action === 'cancel' && (typeof reason !== 'string' || !reason.trim() || reason.trim().length > 500)) {
+    throw new HttpsError('invalid-argument', 'Indica un motivo de cancelación de hasta 500 caracteres.')
+  }
+  if (action === 'complete' && (typeof note !== 'string' || !note.trim() || note.trim().length > 2000)) {
+    throw new HttpsError('invalid-argument', 'Indica el resultado o la nota de cierre (máximo 2000 caracteres).')
+  }
+  if (action === 'reassign' && (typeof technician !== 'string' || !technician.trim())) {
+    throw new HttpsError('invalid-argument', 'Selecciona el técnico de reemplazo.')
+  }
+
+  const ref = db.collection('visitas').doc(visitId)
+  const userEmail = request.auth.token?.email || 'Desconocido'
+  const userRole = request.auth.token?.role || 'Usuario'
+  const result = await db.runTransaction(async (transaction) => {
+    const snapshot = await transaction.get(ref)
+    if (!snapshot.exists) throw new HttpsError('not-found', 'La visita ya no existe.')
+    const data = snapshot.data()
+    assertVisitZoneAccess(request, data)
+    const currentTechs = Array.isArray(data.fumigadores_asignados) ? data.fumigadores_asignados : []
+    const currentDate = getAssistantVisitDate(data.fecha_visita)
+    if (data.estado_visita !== expectedStatus || !currentDate || currentDate.getTime() !== expectedDate.getTime() || JSON.stringify([...currentTechs].sort()) !== JSON.stringify([...expectedTechnicians].sort())) {
+      throw new HttpsError('failed-precondition', 'La visita cambió desde la vista previa. Actualiza la consulta y prepara el cambio nuevamente.')
+    }
+    if (data.estado_visita !== 'Programada') throw new HttpsError('failed-precondition', 'Solo se pueden modificar visitas programadas.')
+
+    const changes = []
+    const update = { updatedAt: admin.firestore.FieldValue.serverTimestamp(), updatedBy: request.auth.uid }
+    if (action === 'complete') {
+      update.estado_visita = 'Realizada'
+      update.estado_facturacion = data.estado_facturacion || 'Pendiente'
+      update.completedAt = admin.firestore.FieldValue.serverTimestamp()
+      update.completedBy = request.auth.uid
+      const combinedNote = [data.notas_visita, `Resultado registrado desde el asistente: ${note.trim()}`].filter(Boolean).join('\n\n')
+      update.notas_visita = combinedNote
+      changes.push({ field: 'estado_visita', before: data.estado_visita, after: 'Realizada' }, { field: 'notas_visita', before: data.notas_visita || '', after: combinedNote })
+    } else if (action === 'cancel') {
+      update.estado_visita = 'Cancelada'
+      update.cancellationReason = reason.trim()
+      update.cancelledAt = admin.firestore.FieldValue.serverTimestamp()
+      update.cancelledBy = request.auth.uid
+      changes.push({ field: 'estado_visita', before: data.estado_visita, after: 'Cancelada' }, { field: 'cancellationReason', before: data.cancellationReason || '', after: reason.trim() })
+    } else {
+      const nextTechs = action === 'unassign' ? [] : [technician.trim()]
+      if (action === 'reassign') {
+        const technicianSnapshot = await transaction.get(db.collection('fumigadores').where('nombreCompleto', '==', technician.trim()).limit(1))
+        if (technicianSnapshot.empty) throw new HttpsError('not-found', 'No se encontró el técnico de reemplazo.')
+        const replacement = technicianSnapshot.docs[0].data()
+        const access = assertVisitManager(request)
+        if ((!access.isGlobal && replacement.zona !== access.zona) || (replacement.zona && replacement.zona !== data.zona)) {
+          throw new HttpsError('permission-denied', 'El técnico de reemplazo no pertenece a la zona de esta visita.')
+        }
+        const start = getAssistantVisitDate(data.fecha_visita)
+        const duration = Number(data.duracion_minutos) || 60
+        const end = new Date(start.getTime() + duration * 60000)
+        const conflicts = await transaction.get(db.collection('visitas').where('fecha_visita', '>=', new Date(start.getTime() - 24 * 60 * 60000)).where('fecha_visita', '<=', end))
+        const overlap = conflicts.docs.some((item) => {
+          if (item.id === visitId) return false
+          const other = item.data()
+          if (['Realizada', 'Cancelada'].includes(other.estado_visita) || !(other.fumigadores_asignados || []).includes(technician.trim())) return false
+          const otherStart = getAssistantVisitDate(other.fecha_visita)
+          const otherEnd = new Date(otherStart.getTime() + (Number(other.duracion_minutos) || 60) * 60000)
+          return start < otherEnd && otherStart < end
+        })
+        if (overlap) throw new HttpsError('failed-precondition', `${technician.trim()} tiene un cruce horario; elige otro técnico.`)
+      }
+      update.fumigadores_asignados = nextTechs
+      changes.push({ field: 'fumigadores_asignados', before: currentTechs, after: nextTechs })
+    }
+
+    transaction.update(ref, update)
+    const auditRef = db.collection('audit_logs').doc()
+    transaction.set(auditRef, {
+      action: `AI_ASSISTANT_${action.toUpperCase()}`,
+      details: `Acción ${action} confirmada desde el Asistente SISFUMI para la visita de ${data.nombre_cliente || 'cliente sin nombre'}.`,
+      performedBy: request.auth.uid, performerEmail: userEmail, adminEmail: userEmail,
+      confirmedBy: { uid: request.auth.uid, email: userEmail, role: userRole },
+      targetData: JSON.stringify({ visitId, zone: data.zona || null }), changes,
+      timestamp: admin.firestore.FieldValue.serverTimestamp(),
+      userAgent: request.rawRequest?.headers['user-agent'] || 'Assistant UI',
+    })
+    return { visitId, action, changes, visitData: data }
+  })
+  let calendarSync = 'no requerido'
+  if (action === 'cancel' && result.visitData.googleEventId) {
+    try {
+      const ownerUid = result.visitData.activeOrganizerUid || result.visitData.calendarOwnerUid || request.auth.uid
+      await deleteCalendarEvent(result.visitData, ownerUid)
+      calendarSync = 'evento eliminado'
+    } catch (calendarError) {
+      logger.warn('Visita cancelada, pero no se pudo eliminar su evento de Calendar.', { visitId, error: calendarError })
+      calendarSync = 'requiere revisión'
+    }
+  }
+  const { visitData: _visitData, ...safeResult } = result
+  return { ...safeResult, calendarSync, message: action === 'cancel' ? `Visita cancelada; motivo y confirmación registrados en auditoría. Google Calendar: ${calendarSync}.` : action === 'complete' ? 'Visita cerrada con resultado y nota; la confirmación quedó registrada en auditoría.' : action === 'unassign' ? 'Técnico retirado de la visita; el cambio quedó registrado en auditoría.' : 'Técnico reemplazado; el cambio quedó registrado en auditoría.' }
+})
+
 exports.confirmAssistantAssignments = protectedCall('planeacion', 'edit', { cors: true }, async (request) => {
   assertRole(request, CLIENT_MANAGER_ROLES)
   const assignments = request.data?.assignments
