@@ -594,7 +594,7 @@ const addUtcDays = (date: Date, days: number) => {
   return result
 }
 
-const getPlanningDateRange = (question: string) => {
+export const getPlanningDateRange = (question: string) => {
   const today = bogotaDateParts()
   const start = bogotaMidnight(today.year, today.month, today.day)
   const normalized = question.toLocaleLowerCase('es-CO')

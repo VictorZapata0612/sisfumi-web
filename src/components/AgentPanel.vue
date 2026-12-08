@@ -15,6 +15,7 @@ import { functions } from '@/firebase/config'
 import {
   getAgentEntityContext,
   getAssignmentProposalContext,
+  getPlanningDateRange,
   getPlanningConflictContext,
   getPlanningContext,
   getTechnicianWorkloadContext,
@@ -200,13 +201,18 @@ const filteredAssistantTemplates = computed(() => planningStore.visitTemplates.f
 ))
 type BatchRescheduleItem = { visitId: string; client: string; expectedDateTime: string; expectedStatus: string; expectedTechnicians: string[]; newDateTime: string }
 type BatchCompleteItem = { visitId: string; client: string; expectedDateTime: string; expectedTechnicians: string[]; note: string }
+type BatchCancelItem = { visitId: string; client: string; expectedDateTime: string; expectedStatus: string; expectedTechnicians: string[] }
 const batchRescheduleItems = ref<Record<string, BatchRescheduleItem>>({})
 const batchReschedulePreview = ref<Array<{ visitId: string; client: string; before: string; after: string }> | null>(null)
 const batchCompleteItems = ref<Record<string, BatchCompleteItem>>({})
 const batchCompletePreview = ref<Array<{ visitId: string; client: string; technicianAssigned: boolean; note: string }> | null>(null)
+const batchCancelItems = ref<Record<string, BatchCancelItem>>({})
+const batchCancelPreview = ref<Array<{ visitId: string; client: string; date: string; technicians: string[]; reason: string }> | null>(null)
+const batchCancelReason = ref('')
 const batchActionError = ref('')
 const isPreparingBatchAction = ref(false)
 const isConfirmingBatchAction = ref(false)
+const selectedBatchCount = computed(() => Object.keys(batchRescheduleItems.value).length + Object.keys(batchCompleteItems.value).length + Object.keys(batchCancelItems.value).length)
 const projectedAssignmentLoads = computed(() => {
   const additions = new Map<string, number>()
   Object.values(selectedAssignments.value).forEach((technician) => additions.set(technician, (additions.get(technician) || 0) + 1))
@@ -228,45 +234,137 @@ const toAssistantISOString = (value: string) => {
 
 const toggleBatchReschedule = (visit: Record<string, unknown>) => {
   const id = typeof visit.id === 'string' ? visit.id : ''
-  const currentDate = dateFromAssistantValue(visit.fecha_visita)
+  const currentDate = getAssistantVisitDate(visit)
   if (!id || !currentDate) return
   if (batchRescheduleItems.value[id]) {
     const next = { ...batchRescheduleItems.value }
     delete next[id]
     batchRescheduleItems.value = next
   } else {
+    const complete = { ...batchCompleteItems.value }; delete complete[id]; batchCompleteItems.value = complete
+    const cancel = { ...batchCancelItems.value }; delete cancel[id]; batchCancelItems.value = cancel
     batchRescheduleItems.value = { ...batchRescheduleItems.value, [id]: {
       visitId: id,
       client: String(visit.cliente || visit.nombre_cliente || 'Cliente sin dato'),
       expectedDateTime: currentDate.toISOString(),
       expectedStatus: String(visit.estado || visit.estado_visita || ''),
-      expectedTechnicians: Array.isArray(visit.fumigadores_asignados) ? visit.fumigadores_asignados.filter((name): name is string => typeof name === 'string') : [],
+      expectedTechnicians: getAssistantTechnicians(visit),
       newDateTime: '',
     } }
   }
   batchReschedulePreview.value = null
+  batchCompletePreview.value = null
+  batchCancelPreview.value = null
   batchActionError.value = ''
 }
 
 const toggleBatchComplete = (visit: Record<string, unknown>) => {
   const id = typeof visit.id === 'string' ? visit.id : ''
-  const currentDate = dateFromAssistantValue(visit.fecha_visita)
+  const currentDate = getAssistantVisitDate(visit)
   if (!id || !currentDate) return
   if (batchCompleteItems.value[id]) {
     const next = { ...batchCompleteItems.value }
     delete next[id]
     batchCompleteItems.value = next
   } else {
+    const reschedule = { ...batchRescheduleItems.value }; delete reschedule[id]; batchRescheduleItems.value = reschedule
+    const cancel = { ...batchCancelItems.value }; delete cancel[id]; batchCancelItems.value = cancel
     batchCompleteItems.value = { ...batchCompleteItems.value, [id]: {
       visitId: id,
       client: String(visit.cliente || visit.nombre_cliente || 'Cliente sin dato'),
       expectedDateTime: currentDate.toISOString(),
-      expectedTechnicians: Array.isArray(visit.fumigadores_asignados) ? visit.fumigadores_asignados.filter((name): name is string => typeof name === 'string') : [],
+      expectedTechnicians: getAssistantTechnicians(visit),
       note: '',
     } }
   }
   batchCompletePreview.value = null
+  batchReschedulePreview.value = null
+  batchCancelPreview.value = null
   batchActionError.value = ''
+}
+
+const toggleBatchCancel = (visit: Record<string, unknown>) => {
+  const id = typeof visit.id === 'string' ? visit.id : ''
+  const currentDate = getAssistantVisitDate(visit)
+  if (!id || !currentDate) return
+  if (batchCancelItems.value[id]) {
+    const next = { ...batchCancelItems.value }
+    delete next[id]
+    batchCancelItems.value = next
+  } else {
+    const reschedule = { ...batchRescheduleItems.value }; delete reschedule[id]; batchRescheduleItems.value = reschedule
+    const complete = { ...batchCompleteItems.value }; delete complete[id]; batchCompleteItems.value = complete
+    batchCancelItems.value = { ...batchCancelItems.value, [id]: {
+      visitId: id,
+      client: String(visit.cliente || visit.nombre_cliente || 'Cliente sin dato'),
+      expectedDateTime: currentDate.toISOString(),
+      expectedStatus: String(visit.estado || visit.estado_visita || ''),
+      expectedTechnicians: getAssistantTechnicians(visit),
+    } }
+  }
+  batchCancelPreview.value = null
+  batchReschedulePreview.value = null
+  batchCompletePreview.value = null
+  batchActionError.value = ''
+}
+
+const clearBatchSelection = () => {
+  batchRescheduleItems.value = {}
+  batchCompleteItems.value = {}
+  batchCancelItems.value = {}
+  batchReschedulePreview.value = null
+  batchCompletePreview.value = null
+  batchCancelPreview.value = null
+  batchCancelReason.value = ''
+  batchActionError.value = ''
+}
+
+const focusBatchCancelReason = async () => {
+  batchCancelPreview.value = null
+  batchActionError.value = ''
+  await nextTick()
+  document.getElementById('batch-cancel-reason')?.focus()
+}
+
+const prepareBatchCancel = async () => {
+  const selected = Object.values(batchCancelItems.value)
+  if (selected.length < 2 || !batchCancelReason.value.trim()) {
+    batchActionError.value = 'Selecciona al menos dos visitas y escribe el motivo común de cancelación.'
+    return
+  }
+  isPreparingBatchAction.value = true
+  batchActionError.value = ''
+  try {
+    const call = httpsCallable(functions, 'confirmAssistantBatchCancel')
+    const result = await call({
+      preview: true,
+      reason: batchCancelReason.value.trim(),
+      items: selected.map(({ visitId, expectedDateTime, expectedStatus, expectedTechnicians }) => ({ visitId, expectedDateTime, expectedStatus, expectedTechnicians })),
+    }) as { data?: { changes?: Array<{ visitId: string; client: string; date: string; technicians: string[]; reason: string }> } }
+    batchCancelPreview.value = result.data?.changes || []
+  } catch (requestError) {
+    batchActionError.value = requestError instanceof Error ? requestError.message : 'No se pudo validar la cancelación en bloque.'
+  } finally { isPreparingBatchAction.value = false }
+}
+
+const confirmBatchCancel = async () => {
+  const preview = batchCancelPreview.value
+  if (!preview?.length || isConfirmingBatchAction.value) return
+  const lines = preview.map((item) => `${item.client} · ${formatAssistantDateTime(item.date)}`).join('\n')
+  if (!window.confirm(`Se cancelarán estas ${preview.length} visitas.\n\n${lines}\n\nMotivo: ${batchCancelReason.value.trim()}\n\n¿Confirmas?`)) return
+  isConfirmingBatchAction.value = true
+  try {
+    const call = httpsCallable(functions, 'confirmAssistantBatchCancel')
+    const result = await call({
+      reason: batchCancelReason.value.trim(),
+      items: Object.values(batchCancelItems.value).map(({ visitId, expectedDateTime, expectedStatus, expectedTechnicians }) => ({ visitId, expectedDateTime, expectedStatus, expectedTechnicians })),
+    }) as { data?: { message?: string } }
+    await appendAssistantMessage({ role: 'assistant', content: result.data?.message || 'Cancelación en bloque confirmada.', sourceLabel: 'Planeación · cancelación en bloque', resultKind: 'fact' })
+    batchCancelItems.value = {}
+    clearBatchSelection()
+  } catch (requestError) {
+    batchActionError.value = requestError instanceof Error ? requestError.message : 'No se pudo confirmar la cancelación en bloque.'
+  } finally { isConfirmingBatchAction.value = false }
 }
 
 const prepareBatchReschedule = async () => {
@@ -628,6 +726,10 @@ const getBogotaDateISO = () => {
   return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
 }
 
+const toBogotaISODate = (date: Date) => new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'America/Bogota', year: 'numeric', month: '2-digit', day: '2-digit',
+}).format(date)
+
 const getBogotaDateRange = (startDate: string | null, inclusiveEndDate: string | null) => {
   const isValidDate = (value: string | null): value is string => {
     if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
@@ -934,6 +1036,16 @@ const dateFromAssistantValue = (value: unknown): Date | null => {
   return Number.isNaN(date.getTime()) ? null : date
 }
 
+const getAssistantVisitDate = (visit: Record<string, unknown>) =>
+  dateFromAssistantValue(visit.fecha_visita ?? visit.fecha)
+
+const getAssistantTechnicians = (visit: Record<string, unknown>) => {
+  const assigned = visit.fumigadores_asignados ?? visit.tecnicos
+  return Array.isArray(assigned)
+    ? assigned.filter((name): name is string => typeof name === 'string')
+    : typeof assigned === 'string' && assigned.trim() ? [assigned.trim()] : []
+}
+
 const hasAssignedTechnicians = (value: unknown): boolean =>
   Array.isArray(value) ? value.length > 0 : typeof value === 'string' && value.trim().length > 0
 
@@ -970,14 +1082,12 @@ const beginReschedule = (visit: Record<string, unknown>) => {
   isPreviewingReschedule.value = false
   const visitId = typeof visit.id === 'string' ? visit.id : ''
   const status = String(visit.estado || visit.estado_visita || '')
-  const currentDate = dateFromAssistantValue(visit.fecha_visita)
+  const currentDate = getAssistantVisitDate(visit)
   if (!visitId || status !== 'Programada' || !currentDate) {
     rescheduleError.value = 'Solo se pueden preparar cambios para visitas programadas con fecha válida.'
     return
   }
-  const assigned = Array.isArray(visit.fumigadores_asignados)
-    ? visit.fumigadores_asignados.filter((name): name is string => typeof name === 'string')
-    : typeof visit.fumigadores_asignados === 'string' ? [visit.fumigadores_asignados] : []
+  const assigned = getAssistantTechnicians(visit)
   rescheduleDraft.value = {
     visitId,
     label: `${String(visit.cliente || visit.nombre_cliente || 'Visita')} · ${String(visit.sucursal || 'Sucursal sin dato')}`,
@@ -1084,10 +1194,8 @@ const confirmAssistantVisitAction = async (visit: Record<string, unknown>, actio
   if (!canEditPlanning.value || isApplyingVisitAction.value) return
   const visitId = typeof visit.id === 'string' ? visit.id : ''
   const expectedStatus = String(visit.estado || visit.estado_visita || '')
-  const expectedDate = dateFromAssistantValue(visit.fecha_visita)
-  const expectedTechnicians = Array.isArray(visit.fumigadores_asignados)
-    ? visit.fumigadores_asignados.filter((name): name is string => typeof name === 'string')
-    : []
+  const expectedDate = getAssistantVisitDate(visit)
+  const expectedTechnicians = getAssistantTechnicians(visit)
   if (!visitId || !expectedDate || expectedStatus !== 'Programada') return
 
   const technician = action === 'reassign' ? window.prompt('Nombre exacto del técnico de reemplazo:')?.trim() : ''
@@ -1974,6 +2082,28 @@ const sendMessage = async () => {
       intent = inferFallbackIntent(content)
     }
 
+    // En un seguimiento sobre el mismo conjunto de visitas, conserva el mes
+    // explícito consultado antes. La frase “esta semana” no debe cambiar octubre
+    // por la semana actual si el usuario pregunta por técnicos para esas visitas.
+    const asksTechniciansForUnassigned = /\b(disponible|disponibilidad|técnic[oa]s?|tecnic[oa]s?)\b/i.test(content) && /\bsin asignar\b/i.test(content)
+    const previousUnassignedMonthQuery = asksTechniciansForUnassigned
+      ? [...messages.value.slice(0, -1)].reverse().find((message) =>
+        message.role === 'user' && isUnassignedVisitsQuestion(message.content) &&
+        /\b(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)\b/i.test(message.content),
+      )
+      : undefined
+    if (previousUnassignedMonthQuery) {
+      const inheritedRange = getPlanningDateRange(previousUnassignedMonthQuery.content)
+      if (inheritedRange) {
+        const rangeEnd = new Date(inheritedRange.endDateISO)
+        rangeEnd.setUTCDate(rangeEnd.getUTCDate() - 1)
+        intent.intent = 'assignment_proposal'
+        intent.dateStart = toBogotaISODate(new Date(inheritedRange.startDateISO))
+        intent.dateEnd = toBogotaISODate(rangeEnd)
+        intent.normalizedQuestion = `${content} (mantén el periodo de ${intent.dateStart} a ${intent.dateEnd} de la consulta anterior)`
+      }
+    }
+
     let normalizedQuestion = intent.normalizedQuestion?.trim() || routingQuestion
     const refersToPriorEntity = /\b(esa sede|ese cliente|ese servicio|esa visita|su visita|sus visitas|all[ií]|lo mismo|la misma)\b/i.test(content)
     const priorClientMessage = [...messages.value.slice(0, -1)].reverse().find((message) =>
@@ -2358,16 +2488,16 @@ const sendMessage = async () => {
             <h4 class="mb-2 text-xs font-semibold uppercase tracking-wide text-gray-400">
               {{ section.title }}
             </h4>
+            <p v-if="canEditPlanning" class="mb-2 rounded-md border border-white/10 bg-white/[0.03] px-3 py-2 text-[11px] text-gray-300">Marca una acción por visita. La tarjeta resaltada muestra lo que llevas seleccionado; puedes cambiar la acción o limpiar toda la selección abajo.</p>
             <p v-if="section.items.length === 0" class="text-xs text-gray-500">
               No hay registros.
             </p>
             <article v-for="(visit, visitIndex) in section.items" :key="`${section.title}-${visitIndex}`"
-              class="mb-2 rounded-md border border-white/10 bg-black/20 p-2 last:mb-0">
+              class="mb-2 rounded-lg border p-3 transition-colors last:mb-0"
+              :class="batchCancelItems[String(visit.id)] ? 'border-red-400/70 bg-red-500/10 ring-1 ring-red-400/30' : batchCompleteItems[String(visit.id)] ? 'border-emerald-400/70 bg-emerald-500/10 ring-1 ring-emerald-400/30' : batchRescheduleItems[String(visit.id)] ? 'border-blue-400/70 bg-blue-500/10 ring-1 ring-blue-400/30' : 'border-white/10 bg-black/20'">
               <div class="flex items-start justify-between gap-2">
-                <p class="font-medium text-gray-100">{{ visit.tipo || 'Tipo sin dato' }}</p>
-                <span class="shrink-0 rounded-full bg-yellow-500/15 px-2 py-0.5 text-[10px] text-yellow-300">
-                  {{ visit.estado || 'Sin estado' }}
-                </span>
+                <div><p class="font-medium text-gray-100">{{ visit.tipo || 'Tipo sin dato' }}</p><span v-if="batchCancelItems[String(visit.id)]" class="mt-1 inline-flex rounded-full bg-red-500/20 px-2 py-0.5 text-[10px] font-semibold text-red-200">Seleccionada para cancelar</span><span v-else-if="batchCompleteItems[String(visit.id)]" class="mt-1 inline-flex rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-semibold text-emerald-200">Seleccionada para cierre</span><span v-else-if="batchRescheduleItems[String(visit.id)]" class="mt-1 inline-flex rounded-full bg-blue-500/20 px-2 py-0.5 text-[10px] font-semibold text-blue-200">Seleccionada para reprogramar</span></div>
+                <span class="shrink-0 rounded-full bg-yellow-500/15 px-2 py-0.5 text-[10px] text-yellow-300">{{ visit.estado || 'Sin estado' }}</span>
               </div>
               <p class="mt-1 text-xs text-gray-300">{{ visit.fechaLegible }}</p>
               <p class="mt-1 text-xs text-gray-400">
@@ -2377,9 +2507,16 @@ const sendMessage = async () => {
                 Sucursal: {{ visit.sucursal || 'Sucursal sin dato' }}
               </p>
               <p v-if="visit.zona" class="text-xs text-gray-500">{{ visit.zona }}</p>
-              <div v-if="canEditPlanning && visit.id && visit.estado === 'Programada'" class="mt-2 flex flex-wrap gap-3 text-[11px] text-gray-300">
-                <label class="inline-flex items-center gap-1.5"><input type="checkbox" :checked="Boolean(batchRescheduleItems[String(visit.id)])" @change="toggleBatchReschedule(visit)">Seleccionar para reprogramación en bloque</label>
-                <label class="inline-flex items-center gap-1.5"><input type="checkbox" :checked="Boolean(batchCompleteItems[String(visit.id)])" @change="toggleBatchComplete(visit)">Seleccionar para cierre en bloque</label>
+              <div v-if="canEditPlanning && visit.id && visit.estado === 'Programada'" class="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <label class="flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-2 text-xs transition" :class="batchRescheduleItems[String(visit.id)] ? 'border-blue-400 bg-blue-500/15 text-blue-100' : 'border-white/10 bg-white/[0.03] text-gray-300 hover:bg-white/[0.07]'">
+                  <input type="checkbox" class="size-4 accent-blue-400" :checked="Boolean(batchRescheduleItems[String(visit.id)])" @change="toggleBatchReschedule(visit)"><span><strong class="block">Reprogramar</strong><span class="text-[10px] opacity-75">En bloque</span></span>
+                </label>
+                <label class="flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-2 text-xs transition" :class="batchCompleteItems[String(visit.id)] ? 'border-emerald-400 bg-emerald-500/15 text-emerald-100' : 'border-white/10 bg-white/[0.03] text-gray-300 hover:bg-white/[0.07]'">
+                  <input type="checkbox" class="size-4 accent-emerald-400" :checked="Boolean(batchCompleteItems[String(visit.id)])" @change="toggleBatchComplete(visit)"><span><strong class="block">Cerrar</strong><span class="text-[10px] opacity-75">En bloque</span></span>
+                </label>
+                <label class="flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-2 text-xs transition" :class="batchCancelItems[String(visit.id)] ? 'border-red-400 bg-red-500/15 text-red-100' : 'border-white/10 bg-white/[0.03] text-gray-300 hover:bg-white/[0.07]'">
+                  <input type="checkbox" class="size-4 accent-red-400" :checked="Boolean(batchCancelItems[String(visit.id)])" @change="toggleBatchCancel(visit)"><span><strong class="block">Cancelar</strong><span class="text-[10px] opacity-75">En bloque</span></span>
+                </label>
               </div>
               <div v-if="batchRescheduleItems[String(visit.id)]" class="mt-2 rounded border border-blue-400/20 bg-blue-400/5 p-2">
                 <label class="block text-[11px] text-blue-100">Nuevo horario · Bogotá</label>
@@ -2393,10 +2530,10 @@ const sendMessage = async () => {
                 <button type="button" class="rounded border border-blue-500/40 px-2.5 py-1.5 text-xs text-blue-200 hover:bg-blue-500/10" @click="assistantEditingVisit = visit as unknown as Visit; showAssistantCreateVisit = true">Editar nota de visita</button>
                 <button type="button" class="rounded border border-emerald-500/40 px-2.5 py-1.5 text-xs text-emerald-200 hover:bg-emerald-500/10 disabled:opacity-50"
                   :disabled="isApplyingVisitAction" @click="confirmAssistantVisitAction(visit, 'complete')">Cerrar con resultado</button>
-                <button v-if="hasAssignedTechnicians(visit.fumigadores_asignados)" type="button" class="rounded border border-amber-500/40 px-2.5 py-1.5 text-xs text-amber-200 hover:bg-amber-500/10 disabled:opacity-50"
+                <button v-if="getAssistantTechnicians(visit).length" type="button" class="rounded border border-amber-500/40 px-2.5 py-1.5 text-xs text-amber-200 hover:bg-amber-500/10 disabled:opacity-50"
                   :disabled="isApplyingVisitAction" @click="confirmAssistantVisitAction(visit, 'unassign')">Retirar técnico</button>
                 <button type="button" class="rounded border border-amber-500/40 px-2.5 py-1.5 text-xs text-amber-200 hover:bg-amber-500/10 disabled:opacity-50"
-                  :disabled="isApplyingVisitAction" @click="confirmAssistantVisitAction(visit, 'reassign')">{{ hasAssignedTechnicians(visit.fumigadores_asignados) ? 'Reemplazar técnico' : 'Asignar técnico' }}</button>
+                  :disabled="isApplyingVisitAction" @click="confirmAssistantVisitAction(visit, 'reassign')">{{ getAssistantTechnicians(visit).length ? 'Reemplazar técnico' : 'Asignar técnico' }}</button>
                 <button type="button" class="rounded border border-red-500/40 px-2.5 py-1.5 text-xs text-red-200 hover:bg-red-500/10 disabled:opacity-50"
                   :disabled="isApplyingVisitAction" @click="confirmAssistantVisitAction(visit, 'cancel')">Cancelar con motivo</button>
               </div>
@@ -2443,11 +2580,12 @@ const sendMessage = async () => {
               </div>
             </article>
           </section>
-          <div v-if="canEditPlanning && index === latestVisitsMessageIndex && (Object.keys(batchRescheduleItems).length || Object.keys(batchCompleteItems).length)" class="mt-3 rounded-md border border-white/10 bg-black/20 p-3">
-            <p class="text-xs font-semibold text-white">Operaciones en bloque</p>
+          <div v-if="canEditPlanning && index === latestVisitsMessageIndex && selectedBatchCount" class="mt-3 rounded-lg border border-white/15 bg-slate-900/70 p-3">
+            <div class="flex flex-wrap items-center justify-between gap-2"><div><p class="text-sm font-semibold text-white">Selección de visitas</p><p class="mt-0.5 text-xs text-gray-300">{{ selectedBatchCount }} seleccionada(s) · Revisa el color de cada tarjeta antes de continuar.</p></div><button type="button" class="rounded border border-white/20 px-2.5 py-1.5 text-xs text-gray-200 hover:bg-white/10" :disabled="isPreparingBatchAction || isConfirmingBatchAction" @click="clearBatchSelection">Limpiar selección</button></div>
             <div class="mt-2 flex flex-wrap gap-2">
               <button v-if="Object.keys(batchRescheduleItems).length" type="button" class="rounded bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50" :disabled="isPreparingBatchAction || isConfirmingBatchAction" @click="prepareBatchReschedule">{{ isPreparingBatchAction ? 'Validando horarios…' : `Revisar reprogramación (${Object.keys(batchRescheduleItems).length})` }}</button>
               <button v-if="Object.keys(batchCompleteItems).length" type="button" class="rounded bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50" :disabled="isPreparingBatchAction || isConfirmingBatchAction" @click="prepareBatchComplete">{{ isPreparingBatchAction ? 'Revisando visitas…' : `Revisar cierre (${Object.keys(batchCompleteItems).length})` }}</button>
+              <button v-if="Object.keys(batchCancelItems).length" type="button" class="rounded bg-red-700 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50" :disabled="isPreparingBatchAction || isConfirmingBatchAction" @click="focusBatchCancelReason">Indicar motivo ({{ Object.keys(batchCancelItems).length }})</button>
             </div>
             <div v-if="batchReschedulePreview" class="mt-3 rounded border border-blue-400/20 p-2 text-xs text-blue-100">
               <p v-for="item in batchReschedulePreview" :key="item.visitId">{{ item.client }} · {{ formatAssistantDateTime(item.before) }} → {{ formatAssistantDateTime(item.after) }}</p>
@@ -2456,6 +2594,18 @@ const sendMessage = async () => {
             <div v-if="batchCompletePreview" class="mt-3 rounded border border-emerald-400/20 p-2 text-xs text-emerald-100">
               <p v-for="item in batchCompletePreview" :key="item.visitId">{{ item.client }} · {{ item.technicianAssigned ? 'Con técnico' : 'Sin técnico; requiere revisión' }} · {{ item.note }}</p>
               <button type="button" class="mt-2 rounded bg-emerald-600 px-3 py-1.5 font-semibold text-white disabled:opacity-50" :disabled="isConfirmingBatchAction" @click="confirmBatchComplete">Confirmar todos los cierres</button>
+            </div>
+            <div v-if="Object.keys(batchCancelItems).length" class="mt-3 rounded-md border border-red-400/25 bg-red-500/5 p-3">
+              <label for="batch-cancel-reason" class="block text-xs font-semibold text-red-100">Motivo común de cancelación</label>
+              <textarea id="batch-cancel-reason" v-model="batchCancelReason" rows="2" maxlength="500" class="mt-1 w-full rounded border border-red-300/20 bg-black/25 px-3 py-2 text-xs text-white placeholder:text-gray-500" placeholder="Escribe el motivo que se registrará en cada visita…" @input="batchCancelPreview = null"></textarea>
+              <p class="mt-1 text-[10px] text-gray-400">El motivo quedará asociado a cada visita y registrado en auditoría.</p>
+              <button type="button" class="mt-2 rounded bg-red-700 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50" :disabled="isPreparingBatchAction || isConfirmingBatchAction || !batchCancelReason.trim() || Object.keys(batchCancelItems).length < 2" @click="prepareBatchCancel">{{ isPreparingBatchAction ? 'Validando cancelación…' : 'Ver vista previa de cancelación' }}</button>
+              <div v-if="batchCancelPreview" class="mt-3 rounded border border-red-300/20 bg-black/20 p-2 text-xs text-red-100">
+                <p class="font-semibold">Se cancelarán {{ batchCancelPreview.length }} visitas</p>
+                <ul class="mt-2 max-h-40 space-y-1 overflow-y-auto"><li v-for="item in batchCancelPreview" :key="item.visitId">{{ item.client }} · {{ formatAssistantDateTime(item.date) }}</li></ul>
+                <p class="mt-2">Motivo: {{ batchCancelReason }}</p>
+                <button type="button" class="mt-2 rounded bg-red-700 px-3 py-1.5 font-semibold text-white disabled:opacity-50" :disabled="isConfirmingBatchAction" @click="confirmBatchCancel">{{ isConfirmingBatchAction ? 'Cancelando…' : 'Confirmar cancelación en bloque' }}</button>
+              </div>
             </div>
             <p v-if="batchActionError" class="mt-2 text-xs text-red-300" role="alert">{{ batchActionError }}</p>
           </div>

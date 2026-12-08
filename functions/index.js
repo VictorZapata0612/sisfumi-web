@@ -6053,6 +6053,89 @@ exports.confirmAssistantBatchComplete = protectedCall('planeacion', 'edit', { co
     : { changes, message: `${changes.length} visitas cerradas con resultado. ${unassignedCount ? `${unassignedCount} no tenía técnico asignado; revísala${unassignedCount === 1 ? '' : 's'}. ` : ''}La operación quedó registrada en auditoría.` }
 })
 
+exports.confirmAssistantBatchCancel = protectedCall('planeacion', 'edit', { cors: true, secrets: [googleClientSecret] }, async (request) => {
+  assertVisitManager(request)
+  const items = request.data?.items
+  const reason = typeof request.data?.reason === 'string' ? request.data.reason.trim() : ''
+  if (!Array.isArray(items) || items.length < 2 || items.length > 50 || items.some((item) =>
+    !item || typeof item.visitId !== 'string' || !item.visitId.trim() || item.visitId.includes('/') ||
+    typeof item.expectedDateTime !== 'string' || typeof item.expectedStatus !== 'string' || !Array.isArray(item.expectedTechnicians))) {
+    throw new HttpsError('invalid-argument', 'Selecciona entre 2 y 50 visitas válidas para cancelar.')
+  }
+  if (new Set(items.map((item) => item.visitId)).size !== items.length) throw new HttpsError('invalid-argument', 'La selección contiene visitas repetidas.')
+  if (!reason || reason.length > 500) throw new HttpsError('invalid-argument', 'Indica un motivo de cancelación de hasta 500 caracteres.')
+  const expectedDates = items.map((item) => parseAssistantRescheduleDateTime(item.expectedDateTime, 'La fecha de la vista previa'))
+  const refs = items.map((item) => db.collection('visitas').doc(item.visitId))
+  const actor = request.auth.token || {}
+  const result = await db.runTransaction(async (transaction) => {
+    const snapshots = await transaction.getAll(...refs)
+    const records = snapshots.map((snapshot, index) => {
+      if (!snapshot.exists) throw new HttpsError('not-found', 'Una de las visitas seleccionadas ya no existe.')
+      const data = snapshot.data()
+      assertVisitZoneAccess(request, data)
+      const currentDate = getAssistantVisitDate(data.fecha_visita)
+      const currentTechnicians = Array.isArray(data.fumigadores_asignados) ? data.fumigadores_asignados : []
+      if (data.estado_visita !== 'Programada' || data.estado_visita !== items[index].expectedStatus ||
+        !currentDate || currentDate.getTime() !== expectedDates[index].getTime() ||
+        JSON.stringify([...currentTechnicians].sort()) !== JSON.stringify([...items[index].expectedTechnicians].sort())) {
+        throw new HttpsError('failed-precondition', 'Una o más visitas cambiaron desde la vista previa. Actualiza la lista y prepara la cancelación nuevamente.')
+      }
+      return { snapshot, data, currentDate, currentTechnicians }
+    })
+    if (request.data?.preview === true) return records.map(({ snapshot, data, currentDate }) => ({
+      visitId: snapshot.id, client: data.nombre_cliente || 'Cliente sin dato',
+      date: currentDate.toISOString(), technicians: data.fumigadores_asignados || [],
+      previousReason: data.cancellationReason || '', reason,
+    }))
+
+    const changes = records.map(({ snapshot, data, currentTechnicians }) => {
+      transaction.update(snapshot.ref, {
+        estado_visita: 'Cancelada', cancellationReason: reason,
+        cancelledAt: admin.firestore.FieldValue.serverTimestamp(), cancelledBy: request.auth.uid,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(), updatedBy: request.auth.uid,
+      })
+      return {
+        visitId: snapshot.id, client: data.nombre_cliente || 'Cliente sin dato',
+        date: getAssistantVisitDate(data.fecha_visita).toISOString(),
+        technicians: currentTechnicians, reason,
+      }
+    })
+    transaction.set(db.collection('audit_logs').doc(), {
+      action: 'AI_ASSISTANT_BATCH_CANCEL',
+      details: `El usuario canceló ${changes.length} visitas desde el Asistente SISFUMI. Motivo: ${reason}`,
+      performedBy: request.auth.uid, performerEmail: actor.email || 'Desconocido', adminEmail: actor.email || 'Desconocido',
+      confirmedBy: { uid: request.auth.uid, email: actor.email || null, role: actor.role || 'Usuario' },
+      targetData: JSON.stringify(changes), changes,
+      timestamp: admin.firestore.FieldValue.serverTimestamp(),
+      userAgent: request.rawRequest?.headers['user-agent'] || 'Assistant UI',
+    })
+    return changes
+  })
+
+  if (request.data?.preview === true) return { changes: result, message: `Vista previa: se cancelarían ${result.length} visitas con el motivo indicado.` }
+  const changes = await Promise.all(result.map(async (item) => {
+    const original = await refs[items.findIndex((entry) => entry.visitId === item.visitId)].get()
+    const visitData = original.data() || {}
+    let calendarSync = 'no requerido'
+    if (visitData.googleEventId) {
+      try {
+        const ownerUid = visitData.activeOrganizerUid || visitData.calendarOwnerUid || request.auth.uid
+        await deleteCalendarEvent(visitData, ownerUid)
+        calendarSync = 'evento eliminado'
+      } catch (calendarError) {
+        logger.warn('Visita cancelada en bloque, pero no se pudo eliminar su evento de Calendar.', { visitId: item.visitId, error: calendarError })
+        calendarSync = 'requiere revisión'
+      }
+    }
+    return { ...item, calendarSync }
+  }))
+  const reviewCount = changes.filter((item) => item.calendarSync === 'requiere revisión').length
+  return {
+    changes,
+    message: `${changes.length} visitas canceladas con motivo y auditoría. ${reviewCount ? `${reviewCount} evento(s) de Google Calendar requieren revisión.` : 'Se completó la sincronización configurada.'}`,
+  }
+})
+
 exports.confirmAssistantAssignments = protectedCall('planeacion', 'edit', { cors: true }, async (request) => {
   assertRole(request, CLIENT_MANAGER_ROLES)
   const assignments = request.data?.assignments
