@@ -396,12 +396,17 @@ const searchEntity = async (term: string, kind: 'client' | 'technician') => {
     }
     const results = kind === 'client' ? result.data.clients || [] : result.data.fumigadores || []
     if (results.length > 0) {
-      const normalizedTerm = term.toLowerCase().replace(/[.,]/g, '')
-      const exact = results.find((item) => {
-        const name = (kind === 'client' ? item.nombreComercial : item.nombreCompleto) || ''
-        return name.toLowerCase().replace(/[.,]/g, '').includes(normalizedTerm)
-      })
-      return exact || results[0]
+      const normalize = (value: string) => value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase('es-CO').replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim()
+      const normalizedTerm = normalize(term)
+      const ranked = results.map((item) => {
+        const name = normalize((kind === 'client' ? item.nombreComercial : item.nombreCompleto) || '')
+        const nameTokens = new Set(name.split(' ').filter(Boolean))
+        const termTokens = normalizedTerm.split(' ').filter(Boolean)
+        const overlap = termTokens.filter((token) => nameTokens.has(token)).length
+        const score = name === normalizedTerm ? 100 : name.includes(normalizedTerm) ? 80 : overlap / Math.max(termTokens.length, 1) * 60
+        return { item, score }
+      }).sort((a, b) => b.score - a.score)
+      if (ranked[0]!.score > 0) return ranked[0]!.item
     }
   }
 
@@ -420,6 +425,7 @@ const summarizeVisits = (
     })
     .slice(0, 10)
     .map((visit) => ({
+    id: visit.id,
     cliente: visit.nombre_cliente || visit.clientName || 'Cliente sin dato',
     sucursal: visit.sucursal || visit.nombre_sucursal || 'Sucursal sin dato',
     fecha: visit.fecha_visita,

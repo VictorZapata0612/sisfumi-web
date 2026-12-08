@@ -42,9 +42,11 @@ type ChatMessage = {
   resultNote?: string
   resultKind?: 'fact' | 'calculation' | 'recommendation' | 'mixed' | 'partial' | 'insufficient' | 'guidance'
   conversationMemory?: { decisions?: string[] }
+  actions?: Array<{ label: string; href?: string; question?: string }>
   structured?: {
     type: 'visits' | 'services' | 'client' | 'dashboard' | 'comparison' | 'trend' | 'conflicts' | 'unassigned' | 'workload' | 'proposal'
     subject?: string
+    entityId?: string
     sections?: Array<{ title: string; key?: string; items: Array<Record<string, unknown>> }>
     branches?: Record<string, Array<Record<string, unknown>>>
     kpis?: Array<{ label: string; value: string | number }>
@@ -942,6 +944,10 @@ const formatUnassignedVisits = (operationalContext: unknown): ChatMessage => {
       ? `Encontré ${context.total} visita${context.total === 1 ? '' : 's'} activa${context.total === 1 ? '' : 's'} sin técnico asignado.`
       : 'No encontré visitas activas sin técnico asignado en el conjunto consultado.',
     resultNote: context.limitado ? 'Mostrando los primeros 30 registros disponibles.' : undefined,
+    actions: [
+      { label: 'Buscar técnicos disponibles', question: 'Busca técnicos disponibles para las visitas sin asignar esta semana.' },
+      { label: 'Abrir en Planeación', href: '/dashboard/planeacion' },
+    ],
     structured: {
       type: 'unassigned',
       sections: [
@@ -1241,6 +1247,7 @@ const formatPlanning = (
 const formatClientSummary = (entityContext: unknown): ChatMessage => {
   const context = entityContext as {
     cliente?: {
+      id?: string
       nombre?: string
       ciudad?: string
       zona?: string
@@ -1274,6 +1281,7 @@ const formatClientSummary = (entityContext: unknown): ChatMessage => {
         timeZone: 'America/Bogota',
       }).format(date)
     return {
+      id: typeof visit.id === 'string' ? visit.id : undefined,
       primary: present(visit.tipo),
       secondary: `${visitDate} · ${present(visit.estado)}`,
       tertiary: `${present(visit.sucursal)}${visit.zona ? ` · ${String(visit.zona)}` : ''}`,
@@ -1285,6 +1293,7 @@ const formatClientSummary = (entityContext: unknown): ChatMessage => {
     content: `Ficha unificada del cliente ${client.nombre || 'consultado'}: ${branches.length} sucursal(es), ${services.length} servicio(s) (${activeServices} activo(s)) y ${upcoming.length} visita(s) próxima(s).`,
     structured: {
       type: 'client',
+      entityId: client.id,
       subject: client.nombre || 'Cliente consultado',
       metrics: [
         { label: 'Estado', value: present(client.estado) },
@@ -1545,7 +1554,16 @@ const sendMessage = async () => {
       intent = inferFallbackIntent(content)
     }
 
-    const normalizedQuestion = intent.normalizedQuestion?.trim() || routingQuestion
+    let normalizedQuestion = intent.normalizedQuestion?.trim() || routingQuestion
+    const refersToPriorEntity = /\b(esa sede|ese cliente|ese servicio|esa visita|su visita|sus visitas|all[ií]|lo mismo|la misma)\b/i.test(content)
+    const priorClientMessage = [...messages.value.slice(0, -1)].reverse().find((message) =>
+      message.role === 'assistant' && message.structured?.type === 'client' && message.structured.subject,
+    )
+    if (refersToPriorEntity && !intent.entityName && priorClientMessage?.structured?.subject) {
+      intent.entityType = 'client'
+      intent.entityName = priorClientMessage.structured.subject
+      if (!/cliente/i.test(normalizedQuestion)) normalizedQuestion = `${normalizedQuestion} del cliente ${intent.entityName}`
+    }
     const entityLabel = intent.entityType === 'client'
       ? 'cliente'
       : intent.entityType === 'technician'
@@ -1561,6 +1579,16 @@ const sendMessage = async () => {
       await appendAssistantMessage({
         role: 'assistant',
         content: intent.clarifyingQuestion || '¿Me das un poco más de detalle para consultar la información correcta?',
+        sourceLabel: 'SISFUMI · aclaración',
+        resultKind: 'insufficient',
+      })
+      return
+    }
+
+    if (['client_services', 'client_visits', 'client_profile', 'client_summary'].includes(intent.intent) && !intent.entityName) {
+      await appendAssistantMessage({
+        role: 'assistant',
+        content: '¿De qué cliente quieres consultar la información? Puedes escribir su nombre completo o una parte distintiva del nombre.',
         sourceLabel: 'SISFUMI · aclaración',
         resultKind: 'insufficient',
       })
@@ -1822,6 +1850,8 @@ const sendMessage = async () => {
         :class="message.role === 'user' ? 'assistant-user ml-auto border-red-700 bg-red-700 text-white' : 'mr-auto bg-[var(--shell-surface)] text-[var(--shell-text)]'">
         <template v-if="message.structured?.type === 'client'">
           <p class="mb-3 font-semibold text-white">Ficha del cliente · {{ message.structured.subject }}</p>
+          <a v-if="message.structured.entityId" :href="`/dashboard/clientes?clientIdToOpen=${encodeURIComponent(message.structured.entityId)}`"
+            class="mb-3 inline-flex rounded border border-white/15 px-3 py-1.5 text-xs text-gray-200 hover:bg-white/10">Abrir ficha en Clientes</a>
           <div class="mb-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
             <article v-for="metric in message.structured.metrics" :key="metric.label"
               class="rounded-md border border-white/10 bg-black/20 p-2">
@@ -1837,6 +1867,8 @@ const sendMessage = async () => {
               <p class="font-medium text-gray-100">{{ item.primary || 'Registro sin dato' }}</p>
               <p v-if="item.secondary" class="mt-1 text-xs text-gray-400">{{ item.secondary }}</p>
               <p v-if="item.tertiary" class="mt-1 text-xs text-gray-500">{{ item.tertiary }}</p>
+              <a v-if="item.id" :href="`/dashboard/planeacion?visitIdToOpen=${encodeURIComponent(String(item.id))}`"
+                class="mt-2 inline-flex text-xs text-red-300 underline">Abrir visita en Planeación</a>
             </article>
           </section>
         </template>
@@ -2165,6 +2197,12 @@ const sendMessage = async () => {
           </section>
         </template>
         <template v-else>{{ message.content }}</template>
+        <div v-if="message.actions?.length" class="mt-3 flex flex-wrap gap-2">
+          <a v-for="action in message.actions.filter((item) => item.href)" :key="action.label" :href="action.href"
+            class="rounded border border-[var(--shell-border)] px-3 py-1.5 text-xs font-semibold text-[var(--shell-text)] hover:bg-[var(--shell-input)]">{{ action.label }}</a>
+          <button v-for="action in message.actions.filter((item) => item.question)" :key="action.label" type="button"
+            class="rounded bg-red-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-600" @click="askSuggestedQuestion(action.question || '')">{{ action.label }}</button>
+        </div>
         <footer v-if="message.role === 'assistant' && message.queriedAt" class="assistant-message-meta mt-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-[var(--shell-border)] pt-2 text-[10px] text-[var(--shell-muted)]">
           <span v-if="message.resultKind" class="assistant-result-badge rounded-full border px-2 py-0.5 font-semibold" :class="resultKindClass(message.resultKind)">{{ resultKindLabel(message.resultKind) }}</span>
           <span><i class="fas fa-database mr-1.5"></i>{{ message.sourceLabel }}</span>
