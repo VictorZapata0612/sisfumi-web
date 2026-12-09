@@ -659,7 +659,6 @@ const handleAssistantRecurrenceSaved = async () => {
 
 const getRecentConversation = (): AssistantMessage[] =>
   messages.value
-    .filter((message) => message.role === 'user')
     .slice(-6)
     .map((message) => ({
       role: message.role,

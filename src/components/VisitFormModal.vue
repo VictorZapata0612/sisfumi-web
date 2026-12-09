@@ -501,7 +501,10 @@ const handleSubmit = async () => {
   const locationsToSave = !visitToSave.id && selectedBranchAddresses.value.length > 1
     ? availableLocations.value.filter((location) => selectedBranchAddresses.value.includes(location.value))
     : []
-  if (selectedServiceBranches.value.length > 1 && selectedBranchAddresses.value.length === 0) {
+  // La selección múltiple de sucursales solo aplica al crear visitas en bloque.
+  // Al editar una visita existente, la sucursal ya está representada por su ubicación;
+  // el selector múltiple no se muestra y no debe bloquear el cambio de fecha o técnico.
+  if (!isEditMode.value && selectedServiceBranches.value.length > 1 && selectedBranchAddresses.value.length === 0) {
     isSubmitting.value = false
     showToast({ title: 'Selecciona sucursales', message: 'Elige al menos una sucursal para programar el servicio.', type: 'warning' })
     return
