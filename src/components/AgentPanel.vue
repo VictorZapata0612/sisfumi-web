@@ -49,7 +49,7 @@ type ChatMessage = {
   queriedAt?: string
   resultNote?: string
   resultKind?: 'fact' | 'calculation' | 'recommendation' | 'mixed' | 'partial' | 'insufficient' | 'guidance'
-  conversationMemory?: { decisions?: string[] }
+  conversationMemory?: { decisions?: string[]; facts?: string[] }
   actions?: Array<{ label: string; href?: string; question?: string }>
   structured?: {
     type: 'visits' | 'services' | 'client' | 'dashboard' | 'comparison' | 'trend' | 'conflicts' | 'unassigned' | 'workload' | 'proposal' | 'availability'
@@ -662,7 +662,8 @@ const getRecentConversation = (): AssistantMessage[] =>
     .slice(-6)
     .map((message) => ({
       role: message.role,
-      content: message.content.slice(0, 400),
+      content: `${message.role === 'assistant' && message.sourceLabel ? `[${message.sourceLabel}] ` : ''}${message.content}`
+        .slice(0, message.role === 'assistant' ? 1200 : 400),
     }))
 
 const resultKindLabel = (kind: NonNullable<ChatMessage['resultKind']>) => ({
@@ -697,7 +698,11 @@ const getConversationSummary = () => {
     .slice(-4)
     .map((message) => message.content.replace(/\s+/g, ' ').trim().slice(0, 140))
   const earlierResults = olderMessages
-    .filter((message) => message.role === 'assistant' && (message.structured || message.conversationMemory?.decisions?.length))
+    .filter((message) => message.role === 'assistant' && (
+      message.structured || message.conversationMemory?.decisions?.length ||
+      message.conversationMemory?.facts?.length || message.resultKind === 'fact' ||
+      message.resultKind === 'partial' || message.resultKind === 'recommendation'
+    ))
     .slice(-6)
     .map((message) => {
       const structured = message.structured
@@ -710,8 +715,10 @@ const getConversationSummary = () => {
           : '',
         ...(structured?.sections || []).slice(0, 2).map((section) => section.title),
         ...(message.conversationMemory?.decisions || []).slice(0, 2).map((decision) => `Decisión registrada: ${decision}`),
+        ...(message.conversationMemory?.facts || []).slice(0, 2).map((fact) => `Resultado registrado: ${fact}`),
+        `${message.sourceLabel ? `[${message.sourceLabel}] ` : ''}${message.content}`.replace(/\s+/g, ' ').trim(),
       ].filter(Boolean)
-      return details.join(' · ').slice(0, 220)
+      return details.join(' · ').slice(0, 260)
     })
 
   return [
@@ -1185,7 +1192,7 @@ const confirmReschedule = async () => {
     }) as { data?: { message?: string } }
     await appendAssistantMessage({
       role: 'assistant',
-      content: `${result.data?.message || 'Reprogramación confirmada.'} Nueva fecha: ${formatAssistantDateTime(preview.proposedDateTime)}. La confirmación quedó registrada en auditoría.`,
+      content: `${draft.label}: ${formatAssistantDateTime(draft.currentDateTime)} → ${formatAssistantDateTime(preview.proposedDateTime)}. ${result.data?.message || 'Reprogramación confirmada.'} La confirmación quedó registrada en auditoría.`,
       sourceLabel: 'Planeación · reprogramación confirmada',
       resultKind: 'fact',
       conversationMemory: { decisions: [`Reprogramación confirmada para ${draft.label}: ${formatAssistantDateTime(preview.proposedDateTime)}.`] },
@@ -2223,15 +2230,68 @@ const confirmAssistantBatchOperation = async () => {
     const payload = draft.action === 'cancel'
       ? { reason: assistantBatchReason.value.trim(), items }
       : { items }
-    const result = await callable(payload) as { data?: { message?: string } }
+    const result = await callable(payload) as { data?: {
+      message?: string
+      changes?: Array<{
+        calendarSync?: string
+        calendarEventTitle?: string
+        calendarEventId?: string | null
+        date?: string
+      }>
+    } }
     showAssistantBatchDialog.value = false
     assistantBatchDraft.value = null
     assistantBatchPreview.value = null
-    await appendAssistantMessage({ role: 'assistant', content: result.data?.message || (draft.action === 'cancel' ? 'Cancelación confirmada.' : 'Cierre confirmado.'), sourceLabel: draft.action === 'cancel' ? 'Planeación · cancelación confirmada' : 'Planeación · cierre confirmado', resultKind: 'fact' })
+    const calendarReviewFacts = draft.action === 'cancel'
+      ? (result.data?.changes || []).filter((change) => change.calendarSync === 'requiere revisión').map((change) => {
+        const date = change.date ? formatAssistantDateTime(change.date) : 'fecha sin dato'
+        const title = change.calendarEventTitle || 'Evento SISFUMI sin título'
+        return `${title} · ${date}${change.calendarEventId ? ` · ID ${change.calendarEventId}` : ''}`
+      })
+      : []
+    const confirmation = result.data?.message || (draft.action === 'cancel' ? 'Cancelación confirmada.' : 'Cierre confirmado.')
+    const confirmationWithCalendarDetails = calendarReviewFacts.length &&
+      !calendarReviewFacts.every((fact) => confirmation.includes(fact.split(' · ID ')[0] || fact))
+      ? `${confirmation}\nEventos de Google Calendar que requieren revisión: ${calendarReviewFacts.join('; ')}`
+      : confirmation
+    await appendAssistantMessage({
+      role: 'assistant',
+      content: confirmationWithCalendarDetails,
+      sourceLabel: draft.action === 'cancel' ? 'Planeación · cancelación confirmada' : 'Planeación · cierre confirmado',
+      resultKind: 'fact',
+      ...(calendarReviewFacts.length ? { conversationMemory: { facts: calendarReviewFacts } } : {}),
+    })
   } catch (requestError) {
     assistantBatchPreview.value = null
     assistantBatchError.value = requestError instanceof Error ? requestError.message : 'No se pudo confirmar el cambio. Actualiza las visitas y prepara una nueva vista previa.'
   } finally { isAssistantBatchConfirming.value = false }
+}
+
+const answerCalendarEventFollowUp = async (question: string) => {
+  const asksForCalendarEvent = /\b(google\s+calendar|calendar|evento)\b/i.test(question) &&
+    /\b(cu[aá]l|qu[eé]|a\s+qu[eé]|cu[aá]les|identific|refer|t[ií]tulo|fecha|id)\b/i.test(question)
+  if (!asksForCalendarEvent) return false
+
+  const previousCancellation = [...messages.value.slice(0, -1)].reverse().find((message) =>
+    message.role === 'assistant' && message.sourceLabel?.includes('cancelación confirmada'),
+  )
+  if (!previousCancellation) return false
+
+  const details = previousCancellation.conversationMemory?.facts?.filter(Boolean) || []
+  const serverDetails = previousCancellation.content.match(/requieren revisión:\s*([\s\S]*?)(?:\nVisitas canceladas:|$)/i)?.[1]?.trim()
+  const answer = details.length
+    ? `En la cancelación anterior, el evento que quedó pendiente de revisión es: ${details.join('; ')}. La visita sí quedó cancelada en SISFUMI; lo pendiente es revisar la sincronización de ese evento en Google Calendar.`
+    : serverDetails
+      ? `La confirmación anterior identificó este evento pendiente de revisión: ${serverDetails}. La visita sí quedó cancelada en SISFUMI; lo pendiente es revisar su sincronización en Google Calendar.`
+      : `La confirmación anterior informó que ${previousCancellation.content.match(/\d+ evento\(s\) de Google Calendar requieren revisión/i)?.[0] || 'un evento de Google Calendar requiere revisión'}, pero no guardó su título ni su ID. La visita sí quedó cancelada en SISFUMI; no puedo identificar ese evento con la información que quedó en esta conversación.`
+
+  await appendAssistantMessage({
+    role: 'assistant',
+    content: answer,
+    sourceLabel: 'Planeación · detalle de cancelación anterior',
+    resultKind: details.length || serverDetails ? 'fact' : 'partial',
+  })
+  return true
 }
 
 const sendMessage = async () => {
@@ -2246,6 +2306,7 @@ const sendMessage = async () => {
   messages.value.push({ role: 'user', content })
   await saveConversationHistory()
   await scrollToBottom()
+  if (await answerCalendarEventFollowUp(content)) return
   if (await handleConversationalBatchCommand(content)) return
   if (/\b(crear|registrar|agregar)\b.{0,35}\b(cliente|sede|sucursal)\b/i.test(content) && authStore.canAccess('clientes', 'create')) {
     await appendAssistantMessage({ role: 'assistant', content: 'Completa los datos del cliente y sus sedes. El formulario valida campos obligatorios y el NIT duplicado antes de guardar.', sourceLabel: 'Clientes · nuevo registro', resultKind: 'guidance' })

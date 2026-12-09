@@ -559,7 +559,7 @@ exports.classifyAssistantIntent = onCall(
       .slice(-6)
       .map((entry) => ({
         role: entry.role,
-        content: redactAssistantText(entry.content.trim()).slice(0, 600),
+        content: redactAssistantText(entry.content.trim()).slice(0, 1200),
       }))
 
     const model = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite'
@@ -691,7 +691,7 @@ exports.assistantChat = onCall(
       .slice(-6)
       .map((entry) => ({
         role: entry.role,
-        content: redactAssistantText(entry.content).slice(0, 600),
+        content: redactAssistantText(entry.content).slice(0, 1200),
       }))
       .filter(Boolean)
     const contents = [{
@@ -5889,7 +5889,14 @@ exports.confirmAssistantBatchReschedule = protectedCall('planeacion', 'edit', { 
       const record = records.get(item.visitId)
       const current = getAssistantVisitDate(record.data.fecha_visita)
       transaction.update(record.ref, { fecha_visita: admin.firestore.Timestamp.fromDate(item.proposedDate), updatedAt: admin.firestore.FieldValue.serverTimestamp(), updatedBy: request.auth.uid })
-      return { visitId: item.visitId, client: record.data.nombre_cliente || null, before: current.toISOString(), after: item.proposedDate.toISOString() }
+      return {
+        visitId: item.visitId,
+        client: record.data.nombre_cliente || 'Cliente sin dato',
+        branch: record.data.sucursal || record.data.ubicacion || '',
+        service: record.data.tipo_visita || '',
+        before: current.toISOString(),
+        after: item.proposedDate.toISOString(),
+      }
     })
     transaction.set(db.collection('audit_logs').doc(), {
       action: 'AI_ASSISTANT_BATCH_RESCHEDULE', details: `El usuario confirmó la reprogramación en bloque de ${changes.length} visitas desde el Asistente SISFUMI.`,
@@ -5899,9 +5906,15 @@ exports.confirmAssistantBatchReschedule = protectedCall('planeacion', 'edit', { 
     })
     return changes
   })
+  const rescheduleDetails = saved.map((item) => {
+    const formatDate = (value) => new Intl.DateTimeFormat('es-CO', {
+      dateStyle: 'medium', timeStyle: 'short', timeZone: 'America/Bogota',
+    }).format(new Date(value))
+    return `• ${[item.client, item.branch, item.service].filter(Boolean).join(' · ')}: ${formatDate(item.before)} → ${formatDate(item.after)}`
+  })
   return request.data?.preview === true
     ? { changes: saved, message: 'Vista previa válida. Confirma para reprogramar todas las visitas seleccionadas.' }
-    : { changes: saved, message: `${saved.length} visitas reprogramadas. El cambio quedó registrado en auditoría.` }
+    : { changes: saved, message: `${saved.length} visitas reprogramadas. El cambio quedó registrado en auditoría.\n${rescheduleDetails.join('\n')}` }
 })
 
 // Confirmar acciones operativas del asistente sobre una visita. La interfaz
@@ -6012,8 +6025,25 @@ exports.confirmAssistantVisitAction = protectedCall('planeacion', 'edit', { cors
       calendarSync = 'requiere revisión'
     }
   }
-  const { visitData: _visitData, ...safeResult } = result
-  return { ...safeResult, calendarSync, message: action === 'cancel' ? `Visita cancelada; motivo y confirmación registrados en auditoría. Google Calendar: ${calendarSync}.` : action === 'complete' ? 'Visita cerrada con resultado y nota; la confirmación quedó registrada en auditoría.' : action === 'unassign' ? 'Técnico retirado de la visita; el cambio quedó registrado en auditoría.' : 'Técnico reemplazado; el cambio quedó registrado en auditoría.' }
+  const { visitData, ...safeResult } = result
+  const visitDate = getAssistantVisitDate(visitData.fecha_visita)
+  const visitDateLabel = visitDate
+    ? new Intl.DateTimeFormat('es-CO', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'America/Bogota' }).format(visitDate)
+    : 'fecha sin dato'
+  const visitLabel = [visitData.nombre_cliente, visitData.sucursal || visitData.ubicacion, visitData.tipo_visita]
+    .filter((part) => typeof part === 'string' && part.trim()).join(' · ') || 'Visita sin identificación'
+  const actionMessage = action === 'cancel'
+    ? `cancelada con motivo «${reason.trim()}». Google Calendar: ${calendarSync}${calendarSync === 'requiere revisión' && visitData.googleEventId ? `; evento ${visitLabel} · ID ${visitData.googleEventId}` : ''}`
+    : action === 'complete'
+      ? `cerrada como realizada. Resultado registrado: «${note.trim()}»`
+      : action === 'unassign'
+        ? `se retiró el técnico ${result.visitData.fumigadores_asignados?.join(', ') || 'asignado'}`
+        : `se reemplazó el técnico por ${technician.trim()}`
+  return {
+    ...safeResult,
+    calendarSync,
+    message: `${visitLabel} · ${visitDateLabel}: ${actionMessage}. La confirmación quedó registrada en auditoría.`,
+  }
 })
 
 exports.confirmAssistantBatchComplete = protectedCall('planeacion', 'edit', { cors: true }, async (request) => {
@@ -6047,15 +6077,31 @@ exports.confirmAssistantBatchComplete = protectedCall('planeacion', 'edit', { co
       const previous = data.notas_visita || ''
       const next = [previous, `Resultado registrado desde el asistente: ${items[index].note.trim()}`].filter(Boolean).join('\n\n')
       transaction.update(snapshot.ref, { estado_visita: 'Realizada', estado_facturacion: data.estado_facturacion || 'Pendiente', notas_visita: next, completedAt: admin.firestore.FieldValue.serverTimestamp(), completedBy: request.auth.uid, updatedAt: admin.firestore.FieldValue.serverTimestamp(), updatedBy: request.auth.uid })
-      return { visitId: snapshot.id, client: data.nombre_cliente || null, technicianAssigned: Array.isArray(data.fumigadores_asignados) && data.fumigadores_asignados.length > 0, before: { estado_visita: data.estado_visita, notas_visita: previous }, after: { estado_visita: 'Realizada', notas_visita: next } }
+      const visitDate = getAssistantVisitDate(data.fecha_visita)
+      return {
+        visitId: snapshot.id,
+        client: data.nombre_cliente || 'Cliente sin dato',
+        branch: data.sucursal || data.ubicacion || '',
+        service: data.tipo_visita || '',
+        date: visitDate?.toISOString() || null,
+        technicianAssigned: Array.isArray(data.fumigadores_asignados) && data.fumigadores_asignados.length > 0,
+        before: { estado_visita: data.estado_visita, notas_visita: previous },
+        after: { estado_visita: 'Realizada', notas_visita: next },
+      }
     })
     transaction.set(db.collection('audit_logs').doc(), { action: 'AI_ASSISTANT_BATCH_COMPLETE', details: `El usuario cerró ${results.length} visitas desde el Asistente SISFUMI.`, performedBy: request.auth.uid, performerEmail: actor.email || 'Desconocido', adminEmail: actor.email || 'Desconocido', confirmedBy: { uid: request.auth.uid, email: actor.email || null, role: actor.role || 'Usuario' }, targetData: JSON.stringify(results), changes: results, timestamp: admin.firestore.FieldValue.serverTimestamp(), userAgent: request.rawRequest?.headers['user-agent'] || 'Assistant UI' })
     return results
   })
   const unassignedCount = changes.filter((item) => !item.technicianAssigned).length
+  const completedVisits = changes.map((item) => {
+    const dateLabel = item.date
+      ? new Intl.DateTimeFormat('es-CO', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'America/Bogota' }).format(new Date(item.date))
+      : 'fecha sin dato'
+    return `• ${[item.client, item.branch, item.service].filter(Boolean).join(' · ')} · ${dateLabel}${item.technicianAssigned ? '' : ' · sin técnico'}`
+  })
   return request.data?.preview === true
     ? { changes, message: `Vista previa: ${changes.length} visitas. ${unassignedCount ? `${unassignedCount} no tenía técnico asignado.` : 'Todas tienen técnico asignado.'}` }
-    : { changes, message: `${changes.length} visitas cerradas con resultado. ${unassignedCount ? `${unassignedCount} no tenía técnico asignado; revísala${unassignedCount === 1 ? '' : 's'}. ` : ''}La operación quedó registrada en auditoría.` }
+    : { changes, message: `${changes.length} visitas cerradas con resultado. ${unassignedCount ? `${unassignedCount} no tenía técnico asignado; revísala${unassignedCount === 1 ? '' : 's'}. ` : ''}La operación quedó registrada en auditoría.\n${completedVisits.join('\n')}` }
 })
 
 exports.confirmAssistantBatchCancel = protectedCall('planeacion', 'edit', { cors: true, secrets: [googleClientSecret] }, async (request) => {
@@ -6101,6 +6147,7 @@ exports.confirmAssistantBatchCancel = protectedCall('planeacion', 'edit', { cors
       })
       return {
         visitId: snapshot.id, client: data.nombre_cliente || 'Cliente sin dato',
+        branch: data.sucursal || data.ubicacion || '', service: data.tipo_visita || '',
         date: getAssistantVisitDate(data.fecha_visita).toISOString(),
         technicians: currentTechnicians, reason,
       }
@@ -6154,9 +6201,15 @@ exports.confirmAssistantBatchCancel = protectedCall('planeacion', 'edit', { cors
     }).format(new Date(item.date))
     return `${item.calendarEventTitle} · ${formattedDate}${item.calendarEventId ? ` · ID ${item.calendarEventId}` : ''}`
   })
+  const cancelledVisits = changes.map((item) => {
+    const dateLabel = new Intl.DateTimeFormat('es-CO', {
+      dateStyle: 'medium', timeStyle: 'short', timeZone: 'America/Bogota',
+    }).format(new Date(item.date))
+    return `• ${[item.client, item.branch, item.service].filter(Boolean).join(' · ')} · ${dateLabel}`
+  })
   return {
     changes,
-    message: `${changes.length} visitas canceladas con motivo y auditoría. ${reviewCount ? `${reviewCount} evento(s) de Google Calendar requieren revisión: ${reviewDetails.join('; ')}.` : 'Se completó la sincronización configurada.'}`,
+    message: `${changes.length} visitas canceladas con motivo y auditoría. ${reviewCount ? `${reviewCount} evento(s) de Google Calendar requieren revisión: ${reviewDetails.join('; ')}.` : 'Se completó la sincronización configurada.'}\nVisitas canceladas:\n${cancelledVisits.join('\n')}`,
   }
 })
 
@@ -6215,7 +6268,7 @@ exports.confirmAssistantAssignments = protectedCall('planeacion', 'edit', { cors
 
   // EJECUCIÓN TRANSACCIONAL (Evita Race Conditions)
   try {
-    const assignedCount = await db.runTransaction(async (transaction) => {
+    const assignmentChanges = await db.runTransaction(async (transaction) => {
       const visitRefs = Array.from(uniqueAssignments.keys()).map((id) =>
         db.collection('visitas').doc(id),
       )
@@ -6327,6 +6380,9 @@ exports.confirmAssistantAssignments = protectedCall('planeacion', 'edit', { cors
           visitId,
           client: previous.nombre_cliente || null,
           zone: previous.zona || null,
+          branch: previous.sucursal || previous.ubicacion || '',
+          service: previous.tipo_visita || '',
+          date: previous.visitDate?.toISOString() || null,
           before: {
             technicians: Array.isArray(previous.fumigadores_asignados) ? previous.fumigadores_asignados : [],
             status: previous.estado_visita || null,
@@ -6347,15 +6403,24 @@ exports.confirmAssistantAssignments = protectedCall('planeacion', 'edit', { cors
         userAgent: request.rawRequest?.headers['user-agent'] || 'Assistant UI',
       })
 
-      return uniqueAssignments.size
+      return assignmentChanges
     })
 
     logger.info('Asignaciones confirmadas desde el asistente', {
       uid: request.auth.uid,
-      count: assignedCount,
+      count: assignmentChanges.length,
     })
 
-    return { message: `${assignedCount} visita(s) asignada(s) correctamente.` }
+    const assignmentDetails = assignmentChanges.map((item) => {
+      const dateLabel = item.date
+        ? new Intl.DateTimeFormat('es-CO', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'America/Bogota' }).format(new Date(item.date))
+        : 'fecha sin dato'
+      return `• ${[item.client || 'Cliente sin dato', item.branch, item.service].filter(Boolean).join(' · ')} · ${dateLabel} → ${item.after.technicians.join(', ')}`
+    })
+    return {
+      changes: assignmentChanges,
+      message: `${assignmentChanges.length} visita(s) asignada(s) correctamente.\n${assignmentDetails.join('\n')}`,
+    }
 
   } catch (error) {
     logger.error('Error en la transacción de confirmAssistantAssignments:', error)
