@@ -1,8 +1,15 @@
 <script setup lang="ts">
-import { nextTick, ref, watch } from 'vue'
+import { ref, watch } from 'vue'
 import { RouterView, RouterLink, useRoute } from 'vue-router'
+import { recordWhatsAppOrigin } from '@/data/publicFunnel'
 
 const route = useRoute()
+const publicMain = ref<HTMLElement | null>(null)
+
+function focusMain() {
+  publicMain.value?.focus()
+  publicMain.value?.scrollIntoView({ block: 'start' })
+}
 const isMobileMenuOpen = ref(false)
 const menuButton = ref<HTMLButtonElement | null>(null)
 const navigation = [
@@ -32,6 +39,10 @@ watch(() => route.fullPath, closeMenu)
 
 <template>
   <div class="min-h-screen flex flex-col bg-[#0a0a0a] text-white font-sans selection:bg-brand-red selection:text-white">
+    <a href="#contenido" @click.prevent="focusMain"
+      class="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-[70] focus:rounded focus:bg-white focus:p-3 focus:text-black">
+      Saltar al contenido
+    </a>
     <header class="sticky top-0 z-50 border-b border-white/10 bg-[#0a0a0a]/95 backdrop-blur-xl"
       @keydown.esc="dismissMenu">
       <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
@@ -53,7 +64,7 @@ watch(() => route.fullPath, closeMenu)
 
           <div class="flex items-center gap-2 sm:gap-4">
             <RouterLink :to="quoteRoute" @click="closeMenu"
-              class="btn-public-primary !px-3 !py-2 !min-h-11 !text-sm !normal-case !tracking-normal focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4">
+              class="inline-flex shrink-0 min-h-11 items-center rounded-md bg-[#a92839] px-3 py-2 text-sm font-semibold text-white hover:bg-[#8f2031] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4">
               <span class="sm:hidden">Cotizar</span><span class="hidden sm:inline">Solicitar cotización</span>
             </RouterLink>
             <button ref="menuButton" type="button" class="lg:hidden w-11 h-11 grid place-items-center rounded text-white hover:bg-white/10 focus-visible:outline focus-visible:outline-2"
@@ -78,7 +89,7 @@ watch(() => route.fullPath, closeMenu)
       </div>
     </header>
 
-    <main class="flex-grow">
+    <main id="contenido" ref="publicMain" tabindex="-1" class="flex-grow scroll-mt-24">
       <RouterView />
     </main>
 
@@ -111,7 +122,7 @@ watch(() => route.fullPath, closeMenu)
         </div>
 
         <div class="flex justify-center gap-8 mb-12">
-          <a href="https://wa.me/573208722195" target="_blank"
+          <a href="https://wa.me/573208722195" target="_blank" rel="noopener noreferrer" @click="recordWhatsAppOrigin('footer')"
             class="text-gray-500 hover:text-[#25D366] transition-all transform hover:scale-110 hover:-translate-y-1"
             aria-label="WhatsApp">
             <i class="fab fa-whatsapp text-2xl"></i>
@@ -144,7 +155,7 @@ watch(() => route.fullPath, closeMenu)
     <!-- Botón flotante de WhatsApp -->
     <div class="fixed bottom-6 right-6 z-40">
       <a href="https://wa.me/573208722195?text=Hola,%20quisiera%20informaci%C3%B3n%20sobre%20sus%20servicios."
-        target="_blank" rel="noopener noreferrer" aria-label="Chatear por WhatsApp"
+        target="_blank" rel="noopener noreferrer" aria-label="Chatear por WhatsApp" @click="recordWhatsAppOrigin('floating')"
         class="btn btn-whatsapp !py-3 !px-5 !text-base !shadow-[0_0_20px_rgba(37,211,102,0.3)] hover:!shadow-[0_0_30px_rgba(37,211,102,0.5)] transition-shadow duration-300">
         <i class="fab fa-whatsapp text-2xl mr-2"></i>
         <span class="hidden sm:inline">WhatsApp</span>

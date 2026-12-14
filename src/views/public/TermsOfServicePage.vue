@@ -23,7 +23,6 @@ const scrollToTop = () => {
 }
 
 onMounted(() => {
-  document.title = 'Términos y Condiciones | Control Total & P. H.'
   window.scrollTo(0, 0)
   window.addEventListener('scroll', handleScroll)
   return () => window.removeEventListener('scroll', handleScroll)

@@ -15,9 +15,7 @@ const authStore = useAuthStore()
       <p class="mt-4">Cargando sesión...</p>
     </div>
   </div>
-  <main v-else>
-    <RouterView />
-  </main>
+  <RouterView v-else />
 </template>
 
 <style scoped></style>

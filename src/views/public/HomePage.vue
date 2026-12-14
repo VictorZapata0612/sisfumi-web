@@ -1,27 +1,11 @@
 <script setup lang="ts">
-import { ref, onMounted, watch } from 'vue'
+import { ref, onMounted, onUnmounted } from 'vue'
 import { RouterLink } from 'vue-router'
-import { useToast } from '@/composables/useToast'
 import FaqItem from '@/components/FaqItem.vue'
 import AnimatedCounter from '@/components/AnimatedCounter.vue'
-
-const testimonials = [
-  {
-    text: 'El servicio fue impecable. Resolvieron mi problema de hormigas en tiempo récord y con mucha profesionalidad. ¡Totalmente recomendados!',
-    author: 'Ana María G.',
-    role: 'Residente, Cali',
-  },
-  {
-    text: 'Como gerente de un restaurante, la higiene es primordial. Control Total nos ha dado la tranquilidad de tener un ambiente libre de plagas.',
-    author: 'Carlos R.',
-    role: 'Gerente de Restaurante',
-  },
-  {
-    text: 'Contratamos sus servicios para nuestra planta industrial y los resultados han sido excelentes. Su enfoque integral y su tecnología son de primer nivel.',
-    author: 'Javier M.',
-    role: 'Jefe de Operaciones, Sector Industrial',
-  },
-]
+import ControlHomeHero from './ControlHomeHero.vue'
+import PublicServiceCatalog from './PublicServiceCatalog.vue'
+import PublicCaseEvidence from './PublicCaseEvidence.vue'
 
 const plagues = [
   {
@@ -40,7 +24,7 @@ const plagues = [
     name: 'Voladores',
     icon: 'fa-fly',
     description: 'Manejo de moscas, mosquitos y otros insectos aéreos.',
-    link: '/servicios/desinfeccion',
+    link: '/servicios/manejo-integral-de-plagas',
   },
   {
     name: 'Termitas',
@@ -79,67 +63,6 @@ const faqs = [
   },
 ]
 
-const caseStudies = [
-  {
-    problemTitle: 'Infestación en Restaurante',
-    icon: 'fa-utensils',
-    problem:
-      'Un restaurante de alta cocina enfrentaba una recurrente plaga de roedores que ponía en riesgo su reputación y cumplimiento sanitario.',
-    solution:
-      'Se implementó un plan de desratización con estaciones de cebo seguras, sellado de puntos de ingreso y capacitación al personal en buenas prácticas.',
-    result:
-      'Erradicación completa en 72 horas y cero avistamientos en los 6 meses posteriores, asegurando la certificación sanitaria.',
-  },
-  {
-    problemTitle: 'Plaga en Bodega Industrial',
-    icon: 'fa-industry',
-    problem:
-      'Una bodega de almacenamiento de alimentos sufría pérdidas por contaminación de productos debido a una infestación de gorgojos.',
-    solution:
-      'Se realizó una fumigación controlada del silo y se estableció un programa de monitoreo con feromonas y control de temperatura.',
-    result:
-      'Reducción del 99% de la plaga en el primer mes y protección total del inventario, evitando pérdidas económicas significativas.',
-  },
-]
-
-const leadEmail = ref('')
-const { showToast } = useToast()
-
-const handleGuideSignup = (event: Event) => {
-  event.preventDefault()
-  if (leadEmail.value && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(leadEmail.value)) {
-    // Aquí normalmente llamarías a una Cloud Function para guardar el correo.
-    // Por ahora, solo mostramos una notificación de éxito.
-    showToast({
-      title: '¡Gracias por tu interés!',
-      message: 'Tu guía de prevención está en camino a tu correo.',
-      type: 'success',
-    })
-    leadEmail.value = ''
-  } else {
-    showToast({
-      title: 'Correo Inválido',
-      message: 'Por favor, ingresa una dirección de correo electrónico válida.',
-      type: 'warning',
-    })
-  }
-}
-
-const activeTestimonial = ref(0)
-const direction = ref('right') // 'left' o 'right'
-
-// Observamos cambios en el testimonio activo para determinar la dirección de la animación
-watch(activeTestimonial, (newVal, oldVal) => {
-  // Manejo especial para el carrusel cíclico (cuando pasa del último al primero y viceversa)
-  if (oldVal === testimonials.length - 1 && newVal === 0) {
-    direction.value = 'right'
-  } else if (oldVal === 0 && newVal === testimonials.length - 1) {
-    direction.value = 'left'
-  } else {
-    direction.value = newVal > oldVal ? 'right' : 'left'
-  }
-})
-
 const showBackToTop = ref(false)
 const parallaxEl1 = ref<HTMLElement | null>(null)
 const parallaxEl2 = ref<HTMLElement | null>(null)
@@ -163,11 +86,6 @@ const scrollToTop = () => {
 }
 
 onMounted(() => {
-  document.title = 'Control Total & P. H. | Expertos en Protección'
-  const interval = setInterval(() => {
-    activeTestimonial.value = (activeTestimonial.value + 1) % testimonials.length
-  }, 7000)
-
   window.addEventListener('scroll', handleScroll)
 
   // --- Schema Markup Injection ---
@@ -217,14 +135,11 @@ onMounted(() => {
   scriptTag.textContent = JSON.stringify(schemaMarkup)
   document.head.appendChild(scriptTag)
 
-  return () => {
-    clearInterval(interval)
-    window.removeEventListener('scroll', handleScroll)
-    const existingScript = document.getElementById('schema-markup')
-    if (existingScript) {
-      document.head.removeChild(existingScript)
-    }
-  }
+})
+
+onUnmounted(() => {
+  window.removeEventListener('scroll', handleScroll)
+  document.getElementById('schema-markup')?.remove()
 })
 </script>
 
@@ -247,75 +162,8 @@ onMounted(() => {
         class="absolute bottom-[-10%] right-[10%] w-[400px] h-[400px] bg-blue-900/5 rounded-full blur-[100px]"></div>
     </div>
 
-    <!-- HERO SECTION -->
-    <section class="relative z-10 min-h-[90vh] flex items-center justify-center text-center px-4 py-20 overflow-hidden">
-      <!-- Video de Fondo -->
-      <div class="absolute inset-0 z-[-2]">
-        <!--
-              NOTA: Debes conseguir un video y colocarlo en la carpeta `public/videos`.
-              También es recomendable tener una imagen 'poster' para que se muestre mientras carga el video.
-            -->
-        <video autoplay loop muted playsinline class="w-full h-full object-cover" poster="/images/hero-poster.webp">
-          <source src="/videos/hero-background.mp4" type="video/mp4" />
-          Tu navegador no soporta el tag de video.
-        </video>
-      </div>
-      <div class="absolute inset-0 bg-black/60 z-[-1]"></div>
-
-      <div class="relative max-w-5xl mx-auto">
-        <!-- Etiqueta superior -->
-        <span
-          class="inline-block py-1 px-4 mb-6 rounded-full bg-white/5 border border-white/10 text-brand-red text-sm font-bold tracking-[0.2em] backdrop-blur-md">
-          VALLE DEL CAUCA
-        </span>
-
-        <span
-          class="inline-block py-1 px-4 mb-6 rounded-full bg-white/5 border border-white/10 text-brand-red text-sm font-bold tracking-[0.2em] backdrop-blur-md">
-          NORTE DE SANTANDER
-        </span>
-
-        <span
-          class="inline-block py-1 px-4 mb-6 rounded-full bg-white/5 border border-white/10 text-brand-red text-sm font-bold tracking-[0.2em] backdrop-blur-md">
-          OTRAS REGIONES DEL PAIS
-        </span>
-
-        <h1 class="text-5xl md:text-7xl lg:text-8xl font-extrabold !leading-[1.1] tracking-tight mb-8">
-          EXPERTOS EN <br class="hidden md:block" />
-          <span class="text-transparent bg-clip-text bg-gradient-to-br from-white via-gray-200 to-gray-500">
-            PROTECCIÓN
-          </span>
-          <span
-            class="text-transparent bg-clip-text bg-gradient-to-r from-[#d60000] to-[#ef4444] relative inline-block">
-            CERTIFICADA
-            <svg class="absolute w-full h-3 -bottom-2 left-0 text-[#d60000]/40" viewBox="0 0 100 10"
-              preserveAspectRatio="none">
-              <path d="M0 5 Q 50 10 100 5" stroke="currentColor" stroke-width="2" fill="none" />
-            </svg>
-          </span>
-        </h1>
-
-        <p class="mt-8 text-lg md:text-2xl text-gray-400 max-w-2xl mx-auto font-light leading-relaxed">
-          Tecnología avanzada para hogares y empresas. <br class="hidden sm:block" />
-          <span class="text-white font-medium">Tu tranquilidad es nuestra prioridad.</span>
-        </p>
-
-        <div class="mt-12 flex flex-col sm:flex-row items-center justify-center gap-5">
-          <a href="https://wa.me/573208722195?text=Hola,%20quisiera%20solicitar%20una%20inspecci%C3%B3n."
-            target="_blank"
-            class="btn bg-brand-red hover:bg-brand-red-dark text-white shadow-[0_0_30px_rgba(214,0,0,0.3)] hover:shadow-[0_0_40px_rgba(214,0,0,0.5)] transition-shadow duration-300 !py-4 !px-8 !text-lg">
-            Solicitar Inspección Gratis
-          </a>
-          <RouterLink to="/servicios" class="btn-public-secondary !py-4 !px-8 !text-lg">
-            Ver Servicios
-          </RouterLink>
-        </div>
-
-        <p class="mt-8 text-sm text-gray-500 flex items-center justify-center gap-2">
-          <span class="w-2 h-2 rounded-full bg-green-500 animate-pulse"></span>
-          Inspección y Diagnóstico Sin Costo
-        </p>
-      </div>
-    </section>
+    <ControlHomeHero />
+    <PublicServiceCatalog on-home />
 
     <!-- SECCIÓN DE SEGMENTOS -->
     <section class="py-24 relative z-10">
@@ -531,8 +379,8 @@ onMounted(() => {
                   <span class="font-bold text-lg">03</span>
                 </div>
                 <div>
-                  <h3 class="font-bold text-xl text-white mb-1">Atención 24/7</h3>
-                  <p class="text-gray-400 text-sm">Respuesta rápida ante emergencias sanitarias.</p>
+                  <h3 class="font-bold text-xl text-white mb-1">Consulta disponibilidad</h3>
+                  <p class="text-gray-400 text-sm">Contáctanos para conocer los horarios y opciones de atención.</p>
                 </div>
               </div>
             </div>
@@ -567,8 +415,7 @@ onMounted(() => {
             class="h-1 w-24 bg-gradient-to-r from-transparent via-brand-red to-transparent mx-auto rounded-full opacity-50">
           </div>
           <p class="text-lg text-gray-400 mt-6 max-w-2xl mx-auto">
-            Nuestra metodología de 4 pasos garantiza un servicio transparente, seguro y con
-            resultados garantizados.
+            Cuatro pasos para entender el problema, definir el tratamiento y hacer seguimiento.
           </p>
         </div>
 
@@ -633,77 +480,16 @@ onMounted(() => {
       </div>
     </section>
 
-    <!-- SECCIÓN CASOS DE ÉXITO -->
-    <section class="py-24 bg-gray-900/50 relative z-10">
-      <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-        <div class="text-center mb-20" v-scroll-animation.up>
-          <h2 class="text-3xl md:text-5xl font-bold mb-4">
-            Resultados <span class="text-brand-red">Reales</span>
-          </h2>
-          <p class="text-lg text-gray-400 mt-6 max-w-2xl mx-auto">
-            Transformamos problemas complejos en soluciones efectivas. Conoce cómo hemos ayudado a
-            otros clientes.
-          </p>
-        </div>
+    <PublicCaseEvidence />
 
-        <div class="grid md:grid-cols-2 gap-8">
-          <div v-for="(study, index) in caseStudies" :key="study.problemTitle"
-            v-scroll-animation="index === 0 ? 'left' : 'right'"
-            class="bg-gray-800/50 border border-gray-700 rounded-2xl p-8 shadow-lg flex flex-col gap-6">
-            <div class="flex items-center gap-4">
-              <div class="w-12 h-12 bg-brand-red/10 rounded-lg flex items-center justify-center text-brand-red text-2xl"
-                v-if="caseStudies[0]">
-                <i class="fas" :class="study.icon" aria-hidden="true"></i>
-              </div>
-              <h3 class="font-bold text-xl text-white">{{ study.problemTitle }}</h3>
-            </div>
-            <div class="space-y-4">
-              <div>
-                <h4 class="font-bold text-sm uppercase tracking-wider text-gray-400 mb-1">Problema</h4>
-                <p class="text-gray-300 text-sm">{{ study.problem }}</p>
-              </div>
-              <div>
-                <h4 class="font-bold text-sm uppercase tracking-wider text-gray-400 mb-1">Solución</h4>
-                <p class="text-gray-300 text-sm">{{ study.solution }}</p>
-              </div>
-              <div class="bg-green-900/20 border border-green-500/20 p-3 rounded-lg">
-                <h4 class="font-bold text-sm uppercase tracking-wider text-green-400 mb-1">Resultado</h4>
-                <p class="text-white text-sm font-medium">{{ study.result }}</p>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- SECCIÓN CTA SECUNDARIO (Lead Magnet) -->
-    <section class="py-24 bg-gray-900/50 relative z-10">
-      <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 text-center" v-scroll-animation.up>
-        <div class="bg-gray-800/50 border border-gray-700 rounded-2xl p-8 md:p-12 shadow-2xl relative overflow-hidden">
-          <div class="absolute -top-16 -left-16 w-48 h-48 bg-brand-red/10 rounded-full blur-3xl"></div>
-          <div class="absolute -bottom-16 -right-16 w-48 h-48 bg-blue-500/10 rounded-full blur-3xl"></div>
-
-          <div class="relative z-10">
-            <div
-              class="w-16 h-16 mx-auto bg-brand-red/10 rounded-full flex items-center justify-center text-brand-red mb-6 border border-brand-red/20">
-              <i class="fas fa-download text-2xl" aria-hidden="true"></i>
-            </div>
-            <h2 class="text-3xl md:text-4xl font-bold text-white mb-4">
-              Descarga Nuestra Guía Gratuita
-            </h2>
-            <p class="text-gray-400 max-w-xl mx-auto mb-8">
-              Aprende a proteger tu hogar con nuestra guía de prevención de plagas. Ingresa tu
-              correo y recíbela al instante.
-            </p>
-            <form @submit="handleGuideSignup" class="max-w-lg mx-auto flex flex-col sm:flex-row gap-3">
-              <input v-model="leadEmail" type="email" placeholder="Tu correo electrónico"
-                class="input-public flex-grow !py-3" required />
-              <button type="submit" class="btn btn-primary !py-3 !px-6 shadow-lg">
-                ¡La Quiero!
-              </button>
-            </form>
-          </div>
-        </div>
+    <section class="relative z-10 bg-[#231416] py-12 md:py-16 text-center" aria-labelledby="public-help-title">
+      <div class="mx-auto max-w-3xl px-4 sm:px-6">
+        <h2 id="public-help-title" class="text-2xl font-extrabold sm:text-4xl">Cuéntanos qué está pasando</h2>
+        <p class="mx-auto mt-3 max-w-xl text-[#ead8db]">Te orientamos sobre qué revisar y qué servicio tiene sentido para tu espacio.</p>
+        <RouterLink to="/contacto#cotizar"
+          class="mt-5 inline-flex min-h-[46px] items-center rounded-lg bg-[#ac2938] px-5 py-2.5 font-bold text-white hover:bg-[#912130] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4">
+          Solicitar cotización
+        </RouterLink>
       </div>
     </section>
 
@@ -735,80 +521,12 @@ onMounted(() => {
       </div>
     </section>
 
-    <!-- SECCIÓN TESTIMONIOS -->
-    <section class="py-24 bg-white/[0.02] relative z-10">
-      <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 text-center" v-scroll-animation.up>
-        <h2 class="text-2xl text-brand-red font-bold uppercase tracking-widest mb-12">
-          Lo que dicen nuestros clientes
-        </h2>
-        <div class="relative h-[320px] sm:h-[280px] flex items-center justify-center">
-          <transition :name="direction === 'right' ? 'slide-right' : 'slide-left'" mode="out-in">
-            <div :key="activeTestimonial" class="absolute inset-0 flex flex-col items-center justify-center">
-              <i class="fas fa-quote-left text-white/10 text-5xl mb-6" aria-hidden="true"></i>
-              <p class="text-xl md:text-3xl text-gray-200 font-light italic leading-normal mb-8 max-w-2xl">
-                "{{ testimonials[activeTestimonial]?.text }}"
-              </p>
-              <div class="border-t border-white/10 pt-6 w-full max-w-xs mx-auto">
-                <h4 class="text-white font-bold text-lg">
-                  {{ testimonials[activeTestimonial]?.author }}
-                </h4>
-                <span class="text-sm text-brand-red tracking-wide">{{
-                  testimonials[activeTestimonial]?.role
-                  }}</span>
-              </div>
-            </div>
-          </transition>
-        </div>
-        <div class="flex justify-center gap-3 mt-8">
-          <button v-for="(_, i) in testimonials" :key="i" @click="activeTestimonial = i"
-            class="h-2 rounded-full transition-all duration-300" :class="activeTestimonial === i ? 'bg-brand-red w-8' : 'bg-white/20 w-2 hover:bg-white/40'
-              " :aria-label="`Ir al testimonio ${i + 1}`"></button>
-        </div>
-        <!-- Barra de Progreso -->
-        <div class="max-w-xs mx-auto mt-6">
-          <div class="w-full bg-white/10 rounded-full h-0.5 overflow-hidden">
-            <div :key="activeTestimonial" class="bg-[#d60000] h-0.5 rounded-full animate-progress-bar"></div>
-          </div>
-        </div>
-      </div>
-    </section>
   </div>
 </template>
 
 <style scoped>
 .bg-brand-black {
   background-color: #0a0a0a;
-}
-
-/* Estilos para la animación de deslizamiento */
-.slide-right-enter-active,
-.slide-right-leave-active,
-.slide-left-enter-active,
-.slide-left-leave-active {
-  transition: all 0.4s cubic-bezier(0.55, 0.085, 0.68, 0.53);
-  /* Ease-in-quad para un inicio suave */
-}
-
-/* Animación para deslizar hacia la DERECHA (siguiente testimonio) */
-.slide-right-enter-from {
-  opacity: 0;
-  transform: translateX(40px);
-}
-
-.slide-right-leave-to {
-  opacity: 0;
-  transform: translateX(-40px);
-}
-
-/* Animación para deslizar hacia la IZQUIERDA (testimonio anterior) */
-.slide-left-enter-from {
-  opacity: 0;
-  transform: translateX(-40px);
-}
-
-.slide-left-leave-to {
-  opacity: 0;
-  transform: translateX(40px);
 }
 
 /* Transición para el botón de volver arriba */

@@ -1,19 +1,23 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
-import MainLayout from '@/layouts/MainLayout.vue'
 import PublicLayout from '@/layouts/PublicLayout.vue'
-import HomeView from '@/views/HomeView.vue'
 import HomePage from '@/views/public/HomePage.vue'
-import LoginView from '@/views/LoginView.vue'
 import { ROLE_MATRIX } from '@/data/roleMatrix'
+import { syncPageSeo } from '@/data/publicSeoClient'
 
 const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
+  scrollBehavior(to, from, savedPosition) {
+    const isPublic = to.matched.some((record) => record.meta.publicSite)
+    if (!isPublic || to.hash || to.path === from.path) return
+    return savedPosition ?? { top: 0 }
+  },
   routes: [
     {
       // Layout para las páginas públicas (accesibles por visitantes y usuarios logueados)
       path: '/',
       component: PublicLayout,
+      meta: { publicSite: true },
       children: [
         {
           path: '',
@@ -64,27 +68,32 @@ const router = createRouter({
           path: '/terminos-y-condiciones',
           name: 'terminos',
           component: () => import('../views/public/TermsOfServicePage.vue'),
-          meta: { requiresAuth: false } // IMPORTANTE
-        }
+          meta: { requiresAuth: false },
+        },
+        {
+          path: ':pathMatch(.*)*',
+          name: 'public-not-found',
+          component: () => import('../views/public/PublicNotFoundPage.vue'),
+        },
       ],
     },
 
     {
       path: '/login',
       name: 'login',
-      component: LoginView,
+      component: () => import('../views/LoginView.vue'),
     },
 
     {
       // Layout principal para rutas autenticadas bajo /dashboard
       path: '/dashboard',
-      component: MainLayout,
+      component: () => import('../layouts/MainLayout.vue'),
       meta: { requiresAuth: true },
       children: [
         {
           path: '',
           name: 'dashboard',
-          component: HomeView,
+          component: () => import('../views/HomeView.vue'),
         },
         {
           path: 'asistente',
@@ -154,8 +163,7 @@ const router = createRouter({
       ],
     },
 
-    // Redirección para cualquier ruta no encontrada a la página de inicio
-    { path: '/:pathMatch(.*)*', redirect: '/' },
+    { path: '/index.html', redirect: '/' },
   ],
 })
 
@@ -186,6 +194,10 @@ router.beforeEach(async (to, from, next) => {
   else {
     next()
   }
+})
+
+router.afterEach((to, _from, failure) => {
+  if (!failure) syncPageSeo(to.path)
 })
 
 export default router

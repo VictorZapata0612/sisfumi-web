@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { nextTick, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
+import { recordWhatsAppOrigin } from '@/data/publicFunnel'
 
 const route = useRoute()
 const heading = ref<HTMLHeadingElement | null>(null)
@@ -28,7 +29,7 @@ watch(
 watch([city, property, problem], () => {
   message.value = ''
   whatsappUrl.value = ''
-})
+}, { flush: 'sync' })
 
 async function prepareQuote() {
   if (!city.value.trim() || !property.value || !problem.value) return
@@ -79,7 +80,7 @@ async function prepareQuote() {
       <div v-if="whatsappUrl" class="mt-6 rounded-xl border border-white/10 bg-black/25 p-4 sm:p-6">
         <h3 ref="preview" tabindex="-1" class="scroll-mt-28 font-semibold">Vista previa del mensaje</h3>
         <p class="my-3 whitespace-pre-wrap break-words text-sm leading-relaxed text-gray-200">{{ message }}</p>
-        <a :href="whatsappUrl" target="_blank" rel="noopener noreferrer"
+        <a :href="whatsappUrl" target="_blank" rel="noopener noreferrer" @click="recordWhatsAppOrigin('quote')"
           class="btn-public-primary !min-h-12 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4">
           Abrir WhatsApp
         </a>

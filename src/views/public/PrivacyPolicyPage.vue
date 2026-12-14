@@ -24,7 +24,6 @@ const scrollToTop = () => {
 }
 
 onMounted(() => {
-  document.title = 'Política de Privacidad | Control Total & P. H.'
   window.scrollTo(0, 0)
   window.addEventListener('scroll', handleScroll)
   return () => window.removeEventListener('scroll', handleScroll)
