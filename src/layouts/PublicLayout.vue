@@ -1,164 +1,84 @@
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted } from 'vue'
+import { nextTick, ref, watch } from 'vue'
 import { RouterView, RouterLink, useRoute } from 'vue-router'
 
 const route = useRoute()
-
 const isMobileMenuOpen = ref(false)
-const lastScrollY = ref(0)
-const isHeaderVisible = ref(true)
+const menuButton = ref<HTMLButtonElement | null>(null)
+const navigation = [
+  { to: '/', label: 'Inicio' },
+  { to: '/servicios', label: 'Servicios' },
+  { to: '/sobre-nosotros', label: 'Sobre nosotros' },
+  { to: '/contacto', label: 'Contacto' },
+]
+const quoteRoute = { name: 'public-contact', hash: '#cotizar' }
+
+function isCurrent(path: string) {
+  return path === route.path || (path === '/servicios' && route.path.startsWith('/servicios/'))
+}
+
+function dismissMenu() {
+  if (!isMobileMenuOpen.value) return
+  isMobileMenuOpen.value = false
+  menuButton.value?.focus()
+}
 
 function closeMenu() {
   isMobileMenuOpen.value = false
 }
 
-/**
- * Maneja la visibilidad del header al hacer scroll.
- * Se oculta al bajar más de 100px y reaparece al subir.
- */
-function handleScroll() {
-  const currentScrollY = window.scrollY
-  if (currentScrollY > lastScrollY.value && currentScrollY > 100) {
-    isHeaderVisible.value = false
-  } else {
-    isHeaderVisible.value = true
-  }
-  lastScrollY.value = currentScrollY
-}
-
-onMounted(() => {
-  window.addEventListener('scroll', handleScroll)
-})
-
-onUnmounted(() => {
-  window.removeEventListener('scroll', handleScroll)
-})
+watch(() => route.fullPath, closeMenu)
 </script>
 
 <template>
   <div class="min-h-screen flex flex-col bg-[#0a0a0a] text-white font-sans selection:bg-brand-red selection:text-white">
-    <!-- NAVBAR FLOTANTE -->
-    <nav
-      class="fixed w-full z-50 border-b border-white/5 bg-[#0a0a0a]/80 backdrop-blur-xl transition-transform duration-300 ease-in-out"
-      :class="{ '-translate-y-full': !isHeaderVisible }">
+    <header class="sticky top-0 z-50 border-b border-white/10 bg-[#0a0a0a]/95 backdrop-blur-xl"
+      @keydown.esc="dismissMenu">
       <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-        <div class="flex justify-between items-center h-24">
-          <!-- LOGO -->
-          <RouterLink to="/" class="flex-shrink-0 flex items-center gap-3 group">
-            <img class="h-16 w-auto md:h-20 transition-transform duration-300 group-hover:scale-105" src="/logo.png"
-              alt="Control Total & P.H. - Expertos en Control de Plagas" />
-            <div class="flex flex-col leading-none">
-              <span
-                class="font-bold text-lg md:text-xl tracking-wider text-white group-hover:text-gray-200 transition-colors">CONTROL
-                TOTAL</span>
-              <span class="text-[0.6rem] text-gray-400 tracking-[0.2em] group-hover:text-brand-red transition-colors">&
-                P.H.</span>
-            </div>
+        <div class="flex justify-between items-center gap-3 h-20">
+          <RouterLink to="/" @click="closeMenu" class="flex shrink-0 items-center gap-2 rounded focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4">
+            <img class="h-12 w-auto sm:h-14" src="/logo.png" alt="" />
+            <span class="font-bold text-sm sm:text-lg leading-tight">
+              Control Total <span class="block text-xs text-gray-300">&amp; P.H.</span>
+            </span>
           </RouterLink>
 
-          <!-- MENÚ ESCRITORIO -->
-          <div class="hidden md:flex gap-8 text-sm font-semibold items-center tracking-wide">
-            <RouterLink to="/" class="relative transition-colors duration-300 group py-2"
-              :class="route.path === '/' ? 'text-white' : 'text-gray-400'">
-              INICIO
-              <span class="absolute bottom-0 left-0 h-0.5 bg-brand-red transition-all duration-300"
-                :class="route.path === '/' ? 'w-full' : 'w-0 group-hover:w-full'"></span>
+          <nav aria-label="Navegación principal" class="hidden lg:flex items-center gap-6 text-sm font-semibold">
+            <RouterLink v-for="item in navigation" :key="item.to" :to="item.to"
+              class="border-b-2 py-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4"
+              :class="isCurrent(item.to) ? 'border-brand-red text-white' : 'border-transparent text-gray-300 hover:text-white'">
+              {{ item.label }}
             </RouterLink>
-            <RouterLink to="/servicios"
-              class="relative text-gray-300 hover:text-white transition-colors duration-300 group py-2">
-              SERVICIOS
-              <span
-                class="absolute bottom-0 left-0 w-0 h-0.5 bg-brand-red transition-all duration-300 group-hover:w-full"></span>
-            </RouterLink>
-            <RouterLink to="/sobre-nosotros"
-              class="relative text-gray-300 hover:text-white transition-colors duration-300 group py-2">
-              SOBRE NOSOTROS
-              <span
-                class="absolute bottom-0 left-0 w-0 h-0.5 bg-brand-red transition-all duration-300 group-hover:w-full"></span>
-            </RouterLink>
-            <RouterLink to="/contacto"
-              class="relative text-gray-300 hover:text-white transition-colors duration-300 group py-2">
-              CONTACTO
-              <span
-                class="absolute bottom-0 left-0 w-0 h-0.5 bg-brand-red transition-all duration-300 group-hover:w-full"></span>
-            </RouterLink>
+          </nav>
 
-            <RouterLink to="/politicas-de-privacidad"
-              class="relative text-gray-300 hover:text-white transition-colors duration-300 group py-2">
-              POL. DE PRIVACIDAD
-              <span
-                class="absolute bottom-0 left-0 w-0 h-0.5 bg-brand-red transition-all duration-300 group-hover:w-full"></span>
+          <div class="flex items-center gap-2 sm:gap-4">
+            <RouterLink :to="quoteRoute" @click="closeMenu"
+              class="btn-public-primary !px-3 !py-2 !min-h-11 !text-sm !normal-case !tracking-normal focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4">
+              <span class="sm:hidden">Cotizar</span><span class="hidden sm:inline">Solicitar cotización</span>
             </RouterLink>
-
-            <RouterLink to="/terminos-y-condiciones"
-              class="relative text-gray-300 hover:text-white transition-colors duration-300 group py-2">
-              TERM. Y COND.
-              <span
-                class="absolute bottom-0 left-0 w-0 h-0.5 bg-brand-red transition-all duration-300 group-hover:w-full"></span>
-            </RouterLink>
-
-
-            <div class="pl-6 border-l border-white/10">
-              <RouterLink to="/login" target="_blank" rel="noopener noreferrer"
-                class="btn-public-secondary !px-5 !py-2 !text-xs !uppercase !tracking-wider">
-                Zona Admin
-              </RouterLink>
-            </div>
-          </div>
-
-          <!-- BOTÓN MENÚ MÓVIL -->
-          <div class="md:hidden">
-            <button @click="isMobileMenuOpen = !isMobileMenuOpen"
-              class="text-white p-2 rounded-lg hover:bg-white/10 transition-colors focus:outline-none focus:ring-2 focus:ring-brand-red/50"
-              aria-label="Abrir menú">
-              <svg class="w-7 h-7" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16m-7 6h7" />
+            <button ref="menuButton" type="button" class="lg:hidden w-11 h-11 grid place-items-center rounded text-white hover:bg-white/10 focus-visible:outline focus-visible:outline-2"
+              :aria-expanded="isMobileMenuOpen" aria-controls="public-mobile-nav"
+              :aria-label="isMobileMenuOpen ? 'Cerrar menú' : 'Abrir menú'"
+              @click="isMobileMenuOpen = !isMobileMenuOpen">
+              <svg aria-hidden="true" class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path v-if="isMobileMenuOpen" stroke-linecap="round" stroke-width="2" d="M6 6l12 12M6 18L18 6" />
+                <path v-else stroke-linecap="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16" />
               </svg>
             </button>
           </div>
         </div>
+        <nav v-show="isMobileMenuOpen" id="public-mobile-nav" aria-label="Navegación principal"
+          class="lg:hidden grid gap-1 border-t border-white/10 py-3">
+          <RouterLink v-for="item in navigation" :key="item.to" :to="item.to" @click="closeMenu"
+            class="rounded px-3 py-3 font-medium hover:bg-white/10 focus-visible:outline focus-visible:outline-2"
+            :class="isCurrent(item.to) ? 'bg-white/10 text-white' : 'text-gray-300'">
+            {{ item.label }}
+          </RouterLink>
+        </nav>
       </div>
-    </nav>
+    </header>
 
-    <!-- MENÚ MÓVIL (Overlay) -->
-    <div v-if="isMobileMenuOpen" class="fixed inset-0 z-[99]" @click="closeMenu">
-      <div class="absolute inset-0 bg-black/90 backdrop-blur-sm"></div>
-      <div
-        class="absolute top-0 right-0 h-full w-[85%] max-w-sm bg-[#151515] shadow-2xl border-l border-white/10 p-8 flex flex-col"
-        @click.stop>
-        <div class="flex justify-between items-center mb-12 border-b border-white/5 pb-6">
-          <span class="font-bold text-xl text-white tracking-wide">MENÚ</span>
-          <button @click="closeMenu" class="p-2 -mr-2 text-gray-400 hover:text-brand-red transition-colors">
-            <svg class="w-8 h-8" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
-            </svg>
-          </button>
-        </div>
-        <div class="flex flex-col gap-4 text-xl font-medium">
-          <RouterLink to="/" @click="closeMenu"
-            class="hover:text-brand-red hover:pl-2 transition-all duration-300 border-b border-white/5 pb-4"
-            :class="route.path === '/' ? 'text-white' : 'text-gray-400'" active-class="ignore-active"
-            exact-active-class="ignore-active">
-            INICIO</RouterLink>
-          <RouterLink to="/servicios" @click="closeMenu"
-            class="text-gray-400 hover:text-brand-red hover:pl-2 transition-all duration-300 border-b border-white/5 pb-4">
-            SERVICIOS</RouterLink>
-          <RouterLink to="/sobre-nosotros" @click="closeMenu"
-            class="text-gray-400 hover:text-brand-red hover:pl-2 transition-all duration-300 border-b border-white/5 pb-4">
-            SOBRE NOSOTROS</RouterLink>
-          <RouterLink to="/contacto" @click="closeMenu"
-            class="text-gray-400 hover:text-brand-red hover:pl-2 transition-all duration-300 border-b border-white/5 pb-4">
-            CONTACTO</RouterLink>
-          <div class="mt-8">
-            <RouterLink to="/login" @click="closeMenu" class="btn btn-primary w-full justify-center">Zona Administrativa
-            </RouterLink>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- Contenido de la página -->
-    <main class="flex-grow pt-24">
+    <main class="flex-grow">
       <RouterView />
     </main>
 
@@ -212,18 +132,19 @@ onUnmounted(() => {
           <p class="text-gray-600 text-xs tracking-wider">
             © {{ new Date().getFullYear() }} CONTROL TOTAL & P.H. - TODOS LOS DERECHOS RESERVADOS.
           </p>
-          <RouterLink to="/login" target="_blank" rel="noopener noreferrer"
-            class="text-gray-700 hover:text-brand-red text-xs font-bold uppercase tracking-wider transition-colors">
-            Zona Admin
-          </RouterLink>
+          <nav aria-label="Información legal y acceso de equipo" class="flex flex-wrap justify-center gap-x-5 gap-y-3 text-sm text-gray-300">
+            <RouterLink to="/politicas-de-privacidad" class="hover:text-white hover:underline">Política de privacidad</RouterLink>
+            <RouterLink to="/terminos-y-condiciones" class="hover:text-white hover:underline">Términos y condiciones</RouterLink>
+            <RouterLink to="/login" class="hover:text-white hover:underline">Zona Admin</RouterLink>
+          </nav>
         </div>
       </div>
     </footer>
 
     <!-- Botón flotante de WhatsApp -->
-    <div class="fixed bottom-6 right-6 z-[60] animate-bounce hover:animate-none">
+    <div class="fixed bottom-6 right-6 z-40">
       <a href="https://wa.me/573208722195?text=Hola,%20quisiera%20informaci%C3%B3n%20sobre%20sus%20servicios."
-        target="_blank" aria-label="Chatear por WhatsApp"
+        target="_blank" rel="noopener noreferrer" aria-label="Chatear por WhatsApp"
         class="btn btn-whatsapp !py-3 !px-5 !text-base !shadow-[0_0_20px_rgba(37,211,102,0.3)] hover:!shadow-[0_0_30px_rgba(37,211,102,0.5)] transition-shadow duration-300">
         <i class="fab fa-whatsapp text-2xl mr-2"></i>
         <span class="hidden sm:inline">WhatsApp</span>

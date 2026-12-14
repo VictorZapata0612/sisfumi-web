@@ -28,6 +28,7 @@ import {
   limit,
   orderBy,
   query,
+  serverTimestamp,
   setDoc,
   updateDoc,
 } from 'firebase/firestore'
@@ -111,6 +112,27 @@ type Conversation = {
   archived?: boolean
 }
 
+type AssistantUsageMetrics = {
+  requests: number
+  successes?: number
+  errors: number
+  cancellations: number
+  inputTokens: number
+  outputTokens: number
+  attempts?: number
+  estimatedCostUsd: number
+  unpricedRequests?: number
+}
+
+type AssistantUsageSummary = {
+  rangeStart: string
+  rangeEnd: string
+  totals: AssistantUsageMetrics
+  days: Array<AssistantUsageMetrics & { date: string }>
+  models: Array<AssistantUsageMetrics & { model: string; functionName: string }>
+  costBasis: string
+}
+
 type AssistantRescheduleDraft = {
   visitId: string
   label: string
@@ -131,6 +153,15 @@ const input = ref('')
 const isLoading = ref(false)
 const loadingStatus = ref('Preparando la respuesta...')
 const error = ref('')
+const activeAssistantRequestId = ref('')
+const assistantRequestControlReady = ref(false)
+const cancelRequested = ref(false)
+const isCancellingRequest = ref(false)
+const assistantStopNoticeAdded = ref(false)
+const isUsagePanelOpen = ref(false)
+const isLoadingUsage = ref(false)
+const usageError = ref('')
+const usageSummary = ref<AssistantUsageSummary | null>(null)
 const messagesContainer = ref<HTMLElement | null>(null)
 const welcomeMessage: ChatMessage = {
   role: 'assistant',
@@ -249,6 +280,7 @@ onMounted(() => {
 })
 
 const canSend = computed(() => input.value.trim().length > 0 && !isLoading.value)
+const canViewAssistantUsage = computed(() => ['Administrador', 'Jefe'].includes(authStore.userRole || ''))
 const canEditPlanning = computed(() =>
   ['Administrador', 'Jefe', 'Coordinador Nacional', 'Coordinador Valle', 'Coordinador Norte de Santander']
     .includes(authStore.userRole || '') && authStore.canAccess('planeacion', 'edit'),
@@ -1119,6 +1151,9 @@ const formatVisits = (entityContext: unknown): ChatMessage => {
     content: `Visitas de ${subject}`,
     sourceLabel: context.tipo === 'visitas de técnico' ? 'Técnicos · historial de visitas' : 'Clientes · visitas',
     resultKind: 'fact',
+    resultNote: [future, overdue, history].some((section) => section.length >= 10)
+      ? 'Se muestran hasta 10 registros por sección; los conteos pueden ser mayores.'
+      : undefined,
     structured: {
       type: 'visits',
       subject,
@@ -1283,6 +1318,9 @@ const formatClientSummary = (entityContext: unknown): ChatMessage => {
   return {
     role: 'assistant',
     content: `Ficha unificada del cliente ${client.nombre || 'consultado'}: ${branches.length} sucursal(es), ${services.length} servicio(s) (${activeServices} activo(s)) y ${upcoming.length} visita(s) próxima(s).`,
+    resultNote: [upcoming, overdue, history].some((section) => section.length >= 10)
+      ? 'Las visitas próximas, vencidas y el historial muestran hasta 10 registros por sección; revisa los indicadores antes de interpretar los conteos como totales.'
+      : undefined,
     structured: {
       type: 'client',
       subject: client.nombre || 'Cliente consultado',
@@ -1291,8 +1329,8 @@ const formatClientSummary = (entityContext: unknown): ChatMessage => {
         { label: 'Zona', value: present(client.zona) },
         { label: 'Servicios activos', value: activeServices },
         { label: 'Sucursales', value: branches.length },
-        { label: 'Próximas visitas', value: upcoming.length },
-        { label: 'Pendientes vencidas', value: overdue.length },
+        { label: 'Próximas visitas mostradas', value: upcoming.length },
+        { label: 'Vencidas mostradas', value: overdue.length },
       ],
       sections: [
         { title: `Sucursales · ${client.ciudad || 'ciudad sin dato'}`, items: branches.map((branch) => ({ primary: branch.nombre || 'Sucursal sin nombre', secondary: client.ciudad || '', tertiary: client.zona || '' })) },
@@ -1518,6 +1556,74 @@ const sourceLabelForOperationalContext = (context: Record<string, unknown>) => {
   return `Gemini · ${sources.size ? [...sources].join(' + ') : 'orientación general SISFUMI'}`
 }
 
+const isAssistantRequestCancelled = (requestId: string) =>
+  activeAssistantRequestId.value === requestId && cancelRequested.value
+
+const appendAssistantStopNotice = async () => {
+  if (assistantStopNoticeAdded.value) return
+  assistantStopNoticeAdded.value = true
+  await appendAssistantMessage({
+    role: 'assistant',
+    content: 'Respuesta detenida a petición tuya. No se aplicó ningún cambio en SISFUMI.',
+    sourceLabel: 'SISFUMI · control',
+    resultKind: 'guidance',
+  })
+}
+
+const stopAssistantResponse = async () => {
+  const uid = authStore.user?.uid
+  const requestId = activeAssistantRequestId.value
+  if (!uid || !requestId || !assistantRequestControlReady.value || cancelRequested.value || isCancellingRequest.value) return
+  cancelRequested.value = true
+  isCancellingRequest.value = true
+  loadingStatus.value = 'Deteniendo la respuesta...'
+  try {
+    await updateDoc(doc(db, 'users', uid, 'assistant_requests', requestId), {
+      status: 'cancelled',
+      cancelledAt: serverTimestamp(),
+    })
+    await appendAssistantStopNotice()
+  } catch (stopError) {
+    cancelRequested.value = false
+    error.value = stopError instanceof Error
+      ? `No se pudo confirmar la detención: ${stopError.message}`
+      : 'No se pudo confirmar la detención. La respuesta puede continuar.'
+  } finally {
+    isCancellingRequest.value = false
+  }
+}
+
+const loadAssistantUsage = async () => {
+  if (!canViewAssistantUsage.value) return
+  isLoadingUsage.value = true
+  usageError.value = ''
+  try {
+    const getUsage = httpsCallable(functions, 'getAssistantUsageSummary')
+    const result = await getUsage({}) as { data?: AssistantUsageSummary }
+    if (!result.data) throw new Error('No se recibió el resumen de uso.')
+    usageSummary.value = result.data
+  } catch (loadError) {
+    usageError.value = loadError instanceof Error
+      ? loadError.message
+      : 'No se pudo cargar el uso del asistente.'
+  } finally {
+    isLoadingUsage.value = false
+  }
+}
+
+const toggleAssistantUsage = async () => {
+  if (!canViewAssistantUsage.value) return
+  isUsagePanelOpen.value = !isUsagePanelOpen.value
+  if (isUsagePanelOpen.value) await loadAssistantUsage()
+}
+
+const formatAssistantUsd = (value: number) => new Intl.NumberFormat('en-US', {
+  style: 'currency',
+  currency: 'USD',
+  minimumFractionDigits: 6,
+  maximumFractionDigits: 6,
+}).format(value || 0)
+
 const sendMessage = async () => {
   const content = input.value.trim()
   if (!content || isLoading.value) return
@@ -1527,22 +1633,47 @@ const sendMessage = async () => {
   const conversationHistory = getRecentConversation()
   const conversationSummary = getConversationSummary()
   const routingQuestion = getRoutingQuestion(content)
+  const requestId = crypto.randomUUID()
   messages.value.push({ role: 'user', content })
-  await saveConversationHistory()
-  await scrollToBottom()
+  activeAssistantRequestId.value = requestId
+  assistantRequestControlReady.value = false
+  cancelRequested.value = false
+  assistantStopNoticeAdded.value = false
   isLoading.value = true
   loadingStatus.value = 'Preparando la respuesta...'
   try {
+    const uid = authStore.user?.uid
+    if (!uid) throw new Error('Debes iniciar sesión para usar el asistente.')
+    await setDoc(doc(db, 'users', uid, 'assistant_requests', requestId), {
+      status: 'pending',
+      createdAt: serverTimestamp(),
+    })
+    assistantRequestControlReady.value = true
+    await saveConversationHistory()
+    await scrollToBottom()
+
     loadingStatus.value = 'Entendiendo tu pregunta...'
     let intent: AssistantIntentResult
     try {
       const classifyIntent = httpsCallable(functions, 'classifyAssistantIntent')
-      const classified = await classifyIntent({ message: content, history: conversationHistory, conversationSummary }) as { data?: AssistantIntentResult }
+      const classified = await classifyIntent({ message: content, history: conversationHistory, conversationSummary, requestId }) as { data?: AssistantIntentResult & { cancelled?: boolean } }
+      if (isAssistantRequestCancelled(requestId) || classified.data?.cancelled) {
+        await appendAssistantStopNotice()
+        return
+      }
       if (!classified.data || !classified.data.intent) throw new Error('Clasificación incompleta')
       intent = classified.data
     } catch (classificationError) {
+      if (isAssistantRequestCancelled(requestId)) {
+        await appendAssistantStopNotice()
+        return
+      }
       console.warn('No se pudo clasificar semánticamente la consulta; se usará la detección local.', classificationError)
       intent = inferFallbackIntent(content)
+    }
+    if (isAssistantRequestCancelled(requestId)) {
+      await appendAssistantStopNotice()
+      return
     }
 
     const normalizedQuestion = intent.normalizedQuestion?.trim() || routingQuestion
@@ -1583,6 +1714,10 @@ const sendMessage = async () => {
         nota: 'No se consultaron datos operativos para esta conversación.',
       }
       : await getOperationalContext(effectiveQuestion, intent)
+    if (isAssistantRequestCancelled(requestId)) {
+      await appendAssistantStopNotice()
+      return
+    }
     const entityContext = operationalContext.entidadConsultada as
       | {
         tipo?: string
@@ -1635,6 +1770,10 @@ const sendMessage = async () => {
         comparisonRange,
         intent.filters,
       )
+      if (isAssistantRequestCancelled(requestId)) {
+        await appendAssistantStopNotice()
+        return
+      }
       const currentLabel = intent.periodLabel || periodLabel(currentRange, 'periodo actual')
       const previousLabel = periodLabel(comparisonRange, 'periodo de referencia')
       await appendAssistantMessage(formatPeriodComparison(
@@ -1704,11 +1843,26 @@ const sendMessage = async () => {
       context: operationalContext,
       history: conversationHistory.filter((message) => message.role !== 'system'),
       conversationSummary,
-    }) as { data?: { answer?: string; evidenceStatus?: 'supported' | 'partial' | 'insufficient' } }
+      requestId,
+    }) as { data?: { answer?: string; evidenceStatus?: 'supported' | 'partial' | 'insufficient'; cancelled?: boolean } }
+    if (isAssistantRequestCancelled(requestId) || response.data?.cancelled) {
+      await appendAssistantStopNotice()
+      return
+    }
     const answer = response.data?.answer?.trim()
     if (!answer) throw new Error('Gemini no devolvió una respuesta.')
 
     const evidenceStatus = response.data?.evidenceStatus
+    const responseNotes = [
+      evidenceStatus === 'insufficient'
+        ? 'La respuesta no encontró datos autorizados suficientes para resolver la consulta.'
+        : evidenceStatus === 'partial'
+          ? 'La respuesta cubre únicamente la parte sustentada por el contexto consultado.'
+          : '',
+      typeof operationalContext.nota === 'string' && /limitad[oa]|primer[oa]s? \d+|máximo de \d+/i.test(operationalContext.nota)
+        ? operationalContext.nota
+        : '',
+    ].filter(Boolean)
     await appendAssistantMessage({
       role: 'assistant',
       content: answer,
@@ -1718,19 +1872,33 @@ const sendMessage = async () => {
         : evidenceStatus === 'partial'
           ? 'partial'
           : 'mixed',
-      resultNote: evidenceStatus === 'insufficient'
-        ? 'La respuesta no encontró datos autorizados suficientes para resolver la consulta.'
-        : evidenceStatus === 'partial'
-          ? 'La respuesta cubre únicamente la parte sustentada por el contexto consultado.'
-          : undefined,
+      resultNote: responseNotes.length ? responseNotes.join(' ') : undefined,
     })
 
   } catch (requestError) {
+    if (isAssistantRequestCancelled(requestId)) {
+      await appendAssistantStopNotice()
+      return
+    }
     console.error('Error conectando con Gemini:', requestError)
     error.value = requestError instanceof Error
       ? requestError.message
       : 'No se pudo conectar con el asistente en la nube. Inténtalo de nuevo más tarde.'
   } finally {
+    const uid = authStore.user?.uid
+    if (uid) {
+      try {
+        await deleteDoc(doc(db, 'users', uid, 'assistant_requests', requestId))
+      } catch (cleanupError) {
+        console.warn('No se pudo limpiar el control de solicitud del asistente.', cleanupError)
+      }
+    }
+    if (activeAssistantRequestId.value === requestId) {
+      activeAssistantRequestId.value = ''
+      assistantRequestControlReady.value = false
+      cancelRequested.value = false
+      isCancellingRequest.value = false
+    }
     isLoading.value = false
     await scrollToBottom()
   }
@@ -1801,9 +1969,40 @@ const sendMessage = async () => {
         <div class="flex shrink-0 items-center gap-1">
           <button type="button" class="assistant-toolbar-button hidden sm:inline-flex" title="Copiar conversación" aria-label="Copiar conversación" @click="copyConversation"><i class="far fa-copy"></i><span class="hidden md:inline">Copiar</span></button>
           <button type="button" class="assistant-toolbar-button hidden sm:inline-flex" title="Exportar conversación" aria-label="Exportar conversación" @click="exportConversation"><i class="fas fa-download"></i></button>
+          <button v-if="canViewAssistantUsage" type="button" class="assistant-toolbar-button" title="Ver uso del asistente" aria-label="Ver uso del asistente" :aria-expanded="isUsagePanelOpen" @click="toggleAssistantUsage"><i class="fas fa-chart-line"></i><span class="hidden md:inline">Uso IA</span></button>
           <button type="button" class="assistant-toolbar-button" title="Nueva conversación" aria-label="Nueva conversación" :disabled="isLoading" @click="startNewConversation"><i class="fas fa-plus"></i><span class="hidden md:inline">Nueva</span></button>
         </div>
       </header>
+
+      <section v-if="isUsagePanelOpen" class="border-b border-[var(--shell-border)] bg-[var(--shell-surface)] px-4 py-4 sm:px-6" aria-live="polite">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 class="text-sm font-semibold text-[var(--shell-text)]">Uso del asistente · últimos 30 días</h2>
+            <p v-if="usageSummary" class="mt-1 text-[11px] text-[var(--shell-muted)]">{{ usageSummary.rangeStart }} a {{ usageSummary.rangeEnd }}</p>
+          </div>
+          <button type="button" class="assistant-toolbar-button" :disabled="isLoadingUsage" @click="loadAssistantUsage">
+            <i class="fas" :class="isLoadingUsage ? 'fa-spinner fa-spin' : 'fa-rotate'"></i>
+            <span>{{ isLoadingUsage ? 'Actualizando…' : 'Actualizar' }}</span>
+          </button>
+        </div>
+        <p v-if="isLoadingUsage" class="mt-3 text-xs text-[var(--shell-muted)]">Cargando métricas…</p>
+        <p v-else-if="usageError" class="mt-3 text-xs text-red-700">{{ usageError }}</p>
+        <div v-else-if="usageSummary" class="mt-3">
+          <div class="grid grid-cols-2 gap-2 lg:grid-cols-5">
+            <article class="rounded-lg border border-[var(--shell-border)] p-3"><p class="text-[10px] uppercase tracking-wide text-[var(--shell-muted)]">Solicitudes Gemini</p><p class="mt-1 text-lg font-semibold text-[var(--shell-text)]">{{ usageSummary.totals.requests }}</p></article>
+            <article class="rounded-lg border border-[var(--shell-border)] p-3"><p class="text-[10px] uppercase tracking-wide text-[var(--shell-muted)]">Errores</p><p class="mt-1 text-lg font-semibold text-[var(--shell-text)]">{{ usageSummary.totals.errors }}</p></article>
+            <article class="rounded-lg border border-[var(--shell-border)] p-3"><p class="text-[10px] uppercase tracking-wide text-[var(--shell-muted)]">Cancelaciones</p><p class="mt-1 text-lg font-semibold text-[var(--shell-text)]">{{ usageSummary.totals.cancellations }}</p></article>
+            <article class="rounded-lg border border-[var(--shell-border)] p-3"><p class="text-[10px] uppercase tracking-wide text-[var(--shell-muted)]">Tokens · entrada / salida</p><p class="mt-1 text-sm font-semibold text-[var(--shell-text)]">{{ usageSummary.totals.inputTokens.toLocaleString('es-CO') }} / {{ usageSummary.totals.outputTokens.toLocaleString('es-CO') }}</p></article>
+            <article class="rounded-lg border border-[var(--shell-border)] p-3"><p class="text-[10px] uppercase tracking-wide text-[var(--shell-muted)]">Costo estimado</p><p class="mt-1 text-sm font-semibold text-[var(--shell-text)]">{{ formatAssistantUsd(usageSummary.totals.estimatedCostUsd) }}</p></article>
+          </div>
+          <p class="mt-2 text-[10px] leading-4 text-[var(--shell-muted)]">Costo equivalente a tarifas estándar de pago; tu facturación real puede ser $0 mientras uses el nivel gratuito. Solicitudes sin datos de tokens o con otro modelo se cuentan como no tarifadas. Este panel solo muestra totales y no guarda preguntas ni respuestas.</p>
+          <div v-if="usageSummary.days.length" class="mt-3 flex flex-wrap gap-2">
+            <span v-for="day in usageSummary.days" :key="day.date" class="rounded-full border border-[var(--shell-border)] px-2.5 py-1 text-[10px] text-[var(--shell-muted)]">
+              {{ day.date }} · {{ day.requests }} solicitudes · {{ day.errors }} errores · {{ formatAssistantUsd(day.estimatedCostUsd) }}
+            </span>
+          </div>
+        </div>
+      </section>
 
       <div ref="messagesContainer" class="assistant-messages flex-1 space-y-4 overflow-y-auto px-4 py-5 sm:px-8 sm:py-7">
         <div v-if="messages.length === 1 && messages[0]?.role === 'assistant'" class="assistant-welcome mx-auto flex max-w-2xl flex-col items-center px-3 py-8 text-center sm:py-14">
@@ -2181,6 +2380,9 @@ const sendMessage = async () => {
           <span class="typing-dot"></span>
         </span>
         <span>{{ loadingStatus }}</span>
+        <button type="button" class="ml-auto shrink-0 rounded-md border border-[var(--shell-border)] px-2.5 py-1 text-xs font-medium text-[var(--shell-text)] transition hover:border-red-600 hover:text-red-700 disabled:cursor-not-allowed disabled:opacity-50" :disabled="!assistantRequestControlReady || isCancellingRequest" @click="stopAssistantResponse">
+          {{ isCancellingRequest ? 'Deteniendo…' : 'Detener respuesta' }}
+        </button>
       </div>
     </div>
 

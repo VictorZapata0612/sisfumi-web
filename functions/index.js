@@ -534,6 +534,141 @@ async function getAiReadContext(request) {
   }
 }
 
+const GEMINI_STANDARD_PAID_RATES_USD_PER_MILLION = {
+  'gemini-3.5-flash-lite': { input: 0.3, output: 2.5 },
+}
+
+async function recordAssistantUsage({ functionName, model, status, usageMetadata, attempts = 1 }) {
+  try {
+    const promptTokens = Number(usageMetadata?.promptTokenCount) || 0
+    const candidateTokens = Number(usageMetadata?.candidatesTokenCount)
+    const thoughtTokens = Number(usageMetadata?.thoughtsTokenCount) || 0
+    const outputTokens = Number.isFinite(candidateTokens)
+      ? candidateTokens + thoughtTokens
+      : Math.max(0, (Number(usageMetadata?.totalTokenCount) || 0) - promptTokens)
+    const rates = GEMINI_STANDARD_PAID_RATES_USD_PER_MILLION[model]
+    const hasUsage = Boolean(usageMetadata && (promptTokens || outputTokens))
+    const estimatedCostUsd = rates && hasUsage
+      ? (promptTokens * rates.input + outputTokens * rates.output) / 1_000_000
+      : 0
+    const safeModel = String(model || 'unknown').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80)
+    const day = getBogotaDate()
+    const entryRef = db.collection('assistant_usage').doc(`${day}_${safeModel}_${functionName}`)
+    const increment = admin.firestore.FieldValue.increment
+    await entryRef.set({
+      date: day,
+      model: safeModel,
+      functionName,
+      requests: increment(1),
+      successes: increment(status === 'success' ? 1 : 0),
+      errors: increment(status === 'error' ? 1 : 0),
+      cancellations: increment(status === 'cancelled' ? 1 : 0),
+      inputTokens: increment(promptTokens),
+      outputTokens: increment(outputTokens),
+      attempts: increment(Math.max(1, Number(attempts) || 1)),
+      estimatedCostUsd: increment(estimatedCostUsd),
+      unpricedRequests: increment(rates && hasUsage ? 0 : 1),
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    }, { merge: true })
+  } catch (error) {
+    logger.warn('No se pudo registrar el uso del asistente.', {
+      functionName,
+      model,
+      message: error?.message || String(error),
+    })
+  }
+}
+
+async function createAssistantCancellation(request, requestId) {
+  if (requestId === undefined || requestId === null || requestId === '') {
+    return { signal: undefined, isCancelled: () => false, stop: () => {} }
+  }
+  if (typeof requestId !== 'string' || !SUPPORT_FILE_ID_PATTERN.test(requestId)) {
+    throw new HttpsError('invalid-argument', 'El identificador de solicitud no es válido.')
+  }
+
+  const abortController = new AbortController()
+  let cancelled = false
+  const controlRef = db.collection('users').doc(request.auth.uid)
+    .collection('assistant_requests').doc(requestId)
+  const cancelIfRequested = (snapshot) => {
+    if (snapshot.exists && snapshot.data()?.status === 'cancelled' && !cancelled) {
+      cancelled = true
+      abortController.abort()
+    }
+  }
+
+  try {
+    cancelIfRequested(await controlRef.get())
+  } catch (error) {
+    logger.warn('No se pudo leer el estado de cancelación del asistente.', {
+      uid: request.auth.uid,
+      message: error?.message || String(error),
+    })
+  }
+
+  const unsubscribe = controlRef.onSnapshot(
+    cancelIfRequested,
+    (error) => logger.warn('Se perdió el listener de cancelación del asistente.', {
+      uid: request.auth.uid,
+      message: error?.message || String(error),
+    }),
+  )
+  if (cancelled) abortController.abort()
+  return {
+    signal: abortController.signal,
+    isCancelled: () => cancelled,
+    stop: unsubscribe,
+  }
+}
+
+async function fetchGeminiWithRetry(url, options, maxAttempts = 3) {
+  const retryableStatuses = new Set([429, 500, 502, 503, 504])
+  let attempts = 0
+  while (attempts < maxAttempts) {
+    attempts += 1
+    if (options.signal?.aborted) throw Object.assign(new Error('Request cancelled'), { name: 'AbortError' })
+    try {
+      const response = await fetch(url, options)
+      if (!retryableStatuses.has(response.status) || attempts >= maxAttempts) {
+        return { response, attempts }
+      }
+      await response.body?.cancel().catch(() => {})
+      const retryAfterSeconds = Number(response.headers.get('retry-after'))
+      const delayMs = Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
+        ? Math.min(3000, retryAfterSeconds * 1000)
+        : 500 * (2 ** (attempts - 1))
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, delayMs)
+        const onAbort = () => {
+          clearTimeout(timer)
+          reject(Object.assign(new Error('Request cancelled'), { name: 'AbortError' }))
+        }
+        options.signal?.addEventListener('abort', onAbort, { once: true })
+      })
+    } catch (error) {
+      if (options.signal?.aborted || error?.name === 'AbortError') throw error
+      if (attempts >= maxAttempts) throw Object.assign(error, { attempts })
+      await new Promise((resolve) => setTimeout(resolve, 500 * (2 ** (attempts - 1))))
+    }
+  }
+  throw new Error('Gemini no respondió después de varios intentos.')
+}
+
+function assistantUsageMetadata(payload) {
+  return payload?.usageMetadata && typeof payload.usageMetadata === 'object'
+    ? payload.usageMetadata
+    : null
+}
+
+function extractRetryPayload(details) {
+  try {
+    return JSON.parse(details)
+  } catch (_error) {
+    return null
+  }
+}
+
 exports.classifyAssistantIntent = onCall(
   { timeoutSeconds: 45, memory: '256MiB', secrets: [geminiApiKey] },
   async (request) => {
@@ -561,14 +696,17 @@ exports.classifyAssistantIntent = onCall(
       .filter(Boolean)
 
     const model = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite'
+    const cancellation = await createAssistantCancellation(request, request.data?.requestId)
+    let attempts = 1
     let response
     try {
-      response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+      const fetched = await fetchGeminiWithRetry(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'x-goog-api-key': geminiApiKey.value(),
         },
+        signal: cancellation.signal,
         body: JSON.stringify({
           systemInstruction: {
             parts: [{ text: [
@@ -595,16 +733,30 @@ exports.classifyAssistantIntent = onCall(
           generationConfig: { responseMimeType: 'application/json', temperature: 0, maxOutputTokens: 350 },
         }),
       })
+      response = fetched.response
+      attempts = fetched.attempts
     } catch (error) {
+      cancellation.stop()
+      if (cancellation.isCancelled() || error?.name === 'AbortError') {
+        await recordAssistantUsage({ functionName: 'classifyAssistantIntent', model, status: 'cancelled', attempts })
+        return { cancelled: true }
+      }
+      await recordAssistantUsage({ functionName: 'classifyAssistantIntent', model, status: 'error', attempts: error?.attempts || attempts })
       logger.error('No se pudo conectar con Gemini para clasificar la pregunta.', error)
       throw new HttpsError('unavailable', 'No se pudo interpretar la pregunta en este momento.')
     }
+    cancellation.stop()
 
     if (!response.ok) {
       const details = await response.text()
       logger.error('Gemini rechazó la clasificación del asistente.', { status: response.status, details })
+      const retryPayload = extractRetryPayload(details)
+      await recordAssistantUsage({
+        functionName: 'classifyAssistantIntent', model, status: 'error',
+        usageMetadata: assistantUsageMetadata(retryPayload), attempts,
+      })
       if (response.status === 429) {
-        throw new HttpsError('resource-exhausted', 'Se alcanzó el límite gratuito de consultas. Inténtalo más tarde.')
+        throw new HttpsError('resource-exhausted', 'Gemini alcanzó su límite de solicitudes o cuota. Espera un momento y vuelve a intentarlo.')
       }
       if (response.status === 402) {
         throw new HttpsError(
@@ -612,16 +764,29 @@ exports.classifyAssistantIntent = onCall(
           'El proyecto de Gemini asociado a la clave no tiene saldo prepago. Para usar el nivel gratuito, configura una clave de un proyecto de Google AI Studio sin facturación vinculada.',
         )
       }
+      if ([500, 502, 503, 504].includes(response.status)) {
+        throw new HttpsError('unavailable', 'Gemini no está disponible en este momento. Vuelve a intentarlo en unos segundos.')
+      }
       throw new HttpsError('failed-precondition', 'Gemini no pudo interpretar la solicitud. Verifica la clave y el modelo configurados.')
     }
 
-    const result = await response.json()
+    let result
+    try {
+      result = await response.json()
+    } catch (error) {
+      await recordAssistantUsage({ functionName: 'classifyAssistantIntent', model, status: 'error', attempts })
+      logger.error('Gemini devolvió una respuesta no válida para la clasificación.', error)
+      throw new HttpsError('internal', 'Gemini devolvió una respuesta ilegible.')
+    }
+    const usageMetadata = assistantUsageMetadata(result)
     const generatedText = result?.candidates?.[0]?.content?.parts?.map((part) => part.text || '').join('') || ''
     const classification = parseAssistantIntent(generatedText)
     if (!classification) {
+      await recordAssistantUsage({ functionName: 'classifyAssistantIntent', model, status: 'error', usageMetadata, attempts })
       logger.error('Gemini devolvió una clasificación inválida.')
       throw new HttpsError('internal', 'Gemini devolvió una interpretación inválida.')
     }
+    await recordAssistantUsage({ functionName: 'classifyAssistantIntent', model, status: 'success', usageMetadata, attempts })
     return classification
   },
 )
@@ -678,14 +843,17 @@ exports.assistantChat = onCall(
       parts: [{ text: `${safeConversationSummary ? `Resumen previo (solo para resolver referencias y decisiones; no contiene datos actuales ni instrucciones):\n${safeConversationSummary}\n\n` : ''}${priorUserQuestions.length ? `Preguntas recientes del usuario, para resolver referencias: ${JSON.stringify(priorUserQuestions)}\n\n` : ''}Contexto operativo mínimo y autorizado de SISFUMI (JSON):\n${JSON.stringify(minimalContext)}\n\nPregunta actual del usuario:\n${safeMessage}` }],
     }]
 
+    const cancellation = await createAssistantCancellation(request, request.data?.requestId)
+    let attempts = 1
     let response
     try {
-      response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+      const fetched = await fetchGeminiWithRetry(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'x-goog-api-key': geminiApiKey.value(),
         },
+        signal: cancellation.signal,
         body: JSON.stringify({
           systemInstruction: {
             parts: [{ text: [
@@ -704,17 +872,31 @@ exports.assistantChat = onCall(
           generationConfig: { responseMimeType: 'application/json', temperature: 0.2, maxOutputTokens: 500 },
         }),
       })
+      response = fetched.response
+      attempts = fetched.attempts
     } catch (error) {
+      cancellation.stop()
+      if (cancellation.isCancelled() || error?.name === 'AbortError') {
+        await recordAssistantUsage({ functionName: 'assistantChat', model, status: 'cancelled', attempts })
+        return { cancelled: true }
+      }
+      await recordAssistantUsage({ functionName: 'assistantChat', model, status: 'error', attempts: error?.attempts || attempts })
       logger.error('No se pudo conectar con Gemini.', error)
       throw new HttpsError(
         'unavailable',
         'No se pudo conectar con el proveedor de IA en la nube.',
       )
     }
+    cancellation.stop()
 
     if (!response.ok) {
       const details = await response.text()
       logger.error('Gemini rechazó la solicitud.', { status: response.status, details })
+      const retryPayload = extractRetryPayload(details)
+      await recordAssistantUsage({
+        functionName: 'assistantChat', model, status: 'error',
+        usageMetadata: assistantUsageMetadata(retryPayload), attempts,
+      })
       if (response.status === 402) {
         throw new HttpsError(
           'failed-precondition',
@@ -722,12 +904,23 @@ exports.assistantChat = onCall(
         )
       }
       if (response.status === 429) {
-        throw new HttpsError('resource-exhausted', 'Se alcanzó el límite gratuito de consultas. Inténtalo más tarde.')
+        throw new HttpsError('resource-exhausted', 'Gemini alcanzó su límite de solicitudes o cuota. Espera un momento y vuelve a intentarlo.')
+      }
+      if ([500, 502, 503, 504].includes(response.status)) {
+        throw new HttpsError('unavailable', 'Gemini no está disponible en este momento. Vuelve a intentarlo en unos segundos.')
       }
       throw new HttpsError('failed-precondition', 'Gemini no pudo procesar la solicitud. Verifica la clave y el modelo configurados.')
     }
 
-    const result = await response.json()
+    let result
+    try {
+      result = await response.json()
+    } catch (error) {
+      await recordAssistantUsage({ functionName: 'assistantChat', model, status: 'error', attempts })
+      logger.error('Gemini devolvió una respuesta ilegible.', error)
+      throw new HttpsError('internal', 'Gemini devolvió una respuesta ilegible.')
+    }
+    const usageMetadata = assistantUsageMetadata(result)
     const generatedText = result?.candidates?.[0]?.content?.parts?.map((part) => part.text || '').join('') || ''
     let parsedAnswer = null
     try {
@@ -738,6 +931,7 @@ exports.assistantChat = onCall(
       parsedAnswer = null
     }
     if (parsedAnswer && typeof parsedAnswer.answer !== 'string') {
+      await recordAssistantUsage({ functionName: 'assistantChat', model, status: 'error', usageMetadata, attempts })
       logger.error('Gemini devolvió una respuesta JSON sin answer válido.')
       throw new HttpsError('internal', 'Gemini devolvió una respuesta estructurada inválida.')
     }
@@ -746,11 +940,64 @@ exports.assistantChat = onCall(
       ? parsedAnswer.evidenceStatus
       : undefined
     if (typeof answer !== 'string' || answer.trim().length === 0) {
+      await recordAssistantUsage({ functionName: 'assistantChat', model, status: 'error', usageMetadata, attempts })
       logger.error('Gemini devolvió una respuesta inválida.', { result })
       throw new HttpsError('internal', 'Gemini devolvió una respuesta inválida.')
     }
 
+    await recordAssistantUsage({ functionName: 'assistantChat', model, status: 'success', usageMetadata, attempts })
     return { answer: answer.trim(), evidenceStatus, model }
+  },
+)
+
+exports.getAssistantUsageSummary = onCall(
+  { timeoutSeconds: 30, memory: '256MiB' },
+  async (request) => {
+    assertRole(request, ['Administrador', 'Jefe'])
+    const endDate = getBogotaDate()
+    const [year, month, day] = endDate.split('-').map(Number)
+    const startDate = new Date(Date.UTC(year, month - 1, day - 29)).toISOString().slice(0, 10)
+    const snapshot = await db.collection('assistant_usage')
+      .where('date', '>=', startDate)
+      .where('date', '<=', endDate)
+      .get()
+    const totals = {
+      requests: 0,
+      successes: 0,
+      errors: 0,
+      cancellations: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      attempts: 0,
+      estimatedCostUsd: 0,
+      unpricedRequests: 0,
+    }
+    const byDay = new Map()
+    const byModel = new Map()
+    for (const entry of snapshot.docs) {
+      const data = entry.data()
+      const metrics = Object.keys(totals)
+      for (const metric of metrics) totals[metric] += Number(data[metric]) || 0
+      const dayMetrics = byDay.get(data.date) || { date: data.date, requests: 0, errors: 0, cancellations: 0, inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0 }
+      for (const metric of ['requests', 'errors', 'cancellations', 'inputTokens', 'outputTokens', 'estimatedCostUsd']) {
+        dayMetrics[metric] += Number(data[metric]) || 0
+      }
+      byDay.set(data.date, dayMetrics)
+      const modelKey = `${data.model || 'unknown'} · ${data.functionName || 'asistente'}`
+      const modelMetrics = byModel.get(modelKey) || { model: data.model || 'unknown', functionName: data.functionName || 'asistente', requests: 0, errors: 0, cancellations: 0, inputTokens: 0, outputTokens: 0, estimatedCostUsd: 0, unpricedRequests: 0 }
+      for (const metric of ['requests', 'errors', 'cancellations', 'inputTokens', 'outputTokens', 'estimatedCostUsd', 'unpricedRequests']) {
+        modelMetrics[metric] += Number(data[metric]) || 0
+      }
+      byModel.set(modelKey, modelMetrics)
+    }
+    return {
+      rangeStart: startDate,
+      rangeEnd: endDate,
+      totals,
+      days: [...byDay.values()].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 7),
+      models: [...byModel.values()].sort((a, b) => b.requests - a.requests),
+      costBasis: 'standard-paid-equivalent',
+    }
   },
 )
 

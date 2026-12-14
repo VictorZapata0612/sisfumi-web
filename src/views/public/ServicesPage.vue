@@ -242,13 +242,10 @@ import { RouterLink } from 'vue-router'
           personalizada.
         </p>
         <div>
-          <a
-            href="https://wa.me/573208722195?text=Hola,%20quisiera%20una%20cotizaci%C3%B3n%20para%20sus%20servicios."
-            target="_blank"
-            class="btn btn-primary shadow-[0_0_20px_rgba(225,29,72,0.4)] hover:shadow-[0_0_30px_rgba(225,29,72,0.6)] !py-4 !px-8 !text-lg"
+          <RouterLink to="/contacto#cotizar" class="btn btn-primary shadow-[0_0_20px_rgba(225,29,72,0.4)] hover:shadow-[0_0_30px_rgba(225,29,72,0.6)] !py-4 !px-8 !text-lg"
           >
             Solicitar Cotización
-          </a>
+          </RouterLink>
         </div>
       </div>
     </section>

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
+import WhatsAppQuote from './WhatsAppQuote.vue'
 import { httpsCallable } from 'firebase/functions'
 import { functions } from '@/firebase/config'
 import { useToast } from '@/composables/useToast'
@@ -86,6 +87,8 @@ const handleSubmit = async () => {
         </p>
       </div>
     </section>
+
+    <WhatsAppQuote />
 
     <!-- CONTENIDO PRINCIPAL: INFO + FORM -->
     <section class="relative z-10 py-16 md:py-24" v-scroll-animation>
